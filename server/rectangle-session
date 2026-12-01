@@ -518,7 +518,7 @@ EOF
                 exec python3 -I "$assets/smb.py" agent "$token" disable "$folder" ;;
             *) exit 1 ;;
         esac ;;
-    'agent-view '*|'agent-files '*|'agent-upload '*|'agent-file '*|'agent-clipboard '*|'agent-cwd '*)
+    'agent-view '*|'agent-files '*|'agent-upload '*|'agent-file '*|'agent-clipboard '*|'agent-clipboard-image '*|'agent-cwd '*)
         operation=${requested%% *}
         fields=${requested#* }
         token=${fields%% *}
@@ -538,13 +538,16 @@ EOF
                     *) exit 1 ;;
                 esac
                 exec docker exec -i "$name" python3 -I -c "$(cat "$assets/terminal-cwd.py")" "$display" "$action" ;;
-            agent-clipboard)
+            agent-clipboard|agent-clipboard-image)
                 [ -z "$path$file$size$extra" ] || exit 1
                 case $action in
                     sh) display=100 ;; freebuff|codex) display=101 ;; browser) display=128 ;; edit) display=103 ;;
                     edit10[3-9]|edit11[0-9]|edit12[0-7]) display=${action#edit} ;;
                     *) exit 1 ;;
                 esac
+                if [ "$operation" = agent-clipboard-image ]; then
+                    exec timeout 30 docker exec -i -e "DISPLAY=:$display" "$name" python3 -I -c "$(cat "$assets/clipboard_image.py")"
+                fi
                 exec docker exec -i -e "DISPLAY=:$display" "$name" python3 -I /opt/rectangle/clipboard-stream.py ;;
             agent-view)
                 case $action in
@@ -744,7 +747,7 @@ Tasks: {{.PIDs}}' "$name"; then
             fi
         fi
         exit ;;
-    'audio '*|'clipboard '*|'memory '*|'navigation '*)
+    'audio '*|'clipboard '*|'clipboard-image '*|'memory '*|'navigation '*)
         channel=${requested%% *}
         token=${requested#* }
         valid_token "$token" || bad_resolution
@@ -754,6 +757,8 @@ Tasks: {{.PIDs}}' "$name"; then
         case $channel in
             audio) exec docker exec -i "$name" /opt/rectangle/audio-stream ;;
             clipboard) exec docker exec -i "$name" python3 -I /opt/rectangle/clipboard-stream.py ;;
+            clipboard-image)
+                exec timeout 30 docker exec -i "$name" python3 -I -c "$(cat "$assets/clipboard_image.py")" ;;
             memory) exec docker exec -i "$name" python3 -I /opt/rectangle/memory-stream.py ;;
             navigation)
                 [ "$(docker inspect -f '{{index .Config.Labels "rectangle.role"}}' "$name")" = browser ] || exit 1
