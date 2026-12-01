@@ -47,39 +47,45 @@ pub fn paste_image(
     ctx: eframe::egui::Context,
 ) -> io::Result<Receiver<io::Result<bool>>> {
     let (send, receive) = mpsc::channel();
-    thread::Builder::new().name("rectangle-image-paste".into()).spawn(move || {
-        let result = (|| {
-            let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
-            let image = match clipboard.get_image() {
-                Ok(image) => image,
-                Err(arboard::Error::ContentNotAvailable) if !report_empty => return Ok(false),
-                Err(arboard::Error::ContentNotAvailable) => {
-                    return Err(io::Error::other("The clipboard does not contain an image."));
+    thread::Builder::new()
+        .name("rectangle-image-paste".into())
+        .spawn(move || {
+            let result = (|| {
+                let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
+                let image = match clipboard.get_image() {
+                    Ok(image) => image,
+                    Err(arboard::Error::ContentNotAvailable) if !report_empty => return Ok(false),
+                    Err(arboard::Error::ContentNotAvailable) => {
+                        return Err(io::Error::other("The clipboard does not contain an image."));
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                };
+                let png = encode_image(image)?;
+                drop(clipboard);
+                let request = if let Some(view) = view {
+                    format!("agent-clipboard-image {token} {view}")
+                } else {
+                    format!("clipboard-image {token}")
+                };
+                let response = crate::saved::run_with_input(
+                    connection.host.trim(),
+                    connection.key.as_deref(),
+                    &request,
+                    Some(png),
+                    || {},
+                )?
+                .recv()
+                .map_err(io::Error::other)??;
+                if response.trim() != "OK" {
+                    return Err(io::Error::other(
+                        "The server did not confirm the image paste.",
+                    ));
                 }
-                Err(error) => return Err(io::Error::other(error)),
-            };
-            let png = encode_image(image)?;
-            drop(clipboard);
-            let request = if let Some(view) = view {
-                format!("agent-clipboard-image {token} {view}")
-            } else {
-                format!("clipboard-image {token}")
-            };
-            let response = crate::saved::run_with_input(
-                connection.host.trim(),
-                connection.key.as_deref(),
-                &request,
-                Some(png),
-                || {},
-            )?.recv().map_err(io::Error::other)??;
-            if response.trim() != "OK" {
-                return Err(io::Error::other("The server did not confirm the image paste."));
-            }
-            Ok(true)
-        })();
-        let _ = send.send(result);
-        ctx.request_repaint();
-    })?;
+                Ok(true)
+            })();
+            let _ = send.send(result);
+            ctx.request_repaint();
+        })?;
     Ok(receive)
 }
 
@@ -231,13 +237,18 @@ mod tests {
             bytes: (&rgba[..]).into(),
         })
         .unwrap();
-        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().as_raw(), &rgba);
-        assert!(encode_image(arboard::ImageData {
-            width: usize::MAX,
-            height: 2,
-            bytes: (&[][..]).into(),
-        })
-        .is_err());
+        assert_eq!(
+            image::load_from_memory(&png).unwrap().to_rgba8().as_raw(),
+            &rgba
+        );
+        assert!(
+            encode_image(arboard::ImageData {
+                width: usize::MAX,
+                height: 2,
+                bytes: (&[][..]).into(),
+            })
+            .is_err()
+        );
     }
 
     #[test]

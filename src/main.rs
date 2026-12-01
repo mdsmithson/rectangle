@@ -3400,8 +3400,13 @@ impl Rectangle {
             if edit {
                 self.edit_settings();
             }
-            if let Some((index, action)) = tab_action {
-                self.apply_tab_action(&ctx, index, action);
+            if let Some((index, action)) = tab_action.take() {
+                if matches!(action, TabAction::PasteImage) {
+                    self.apply_tab_action(&ctx, index, TabAction::Select);
+                    tab_action = Some((index, action));
+                } else {
+                    self.apply_tab_action(&ctx, index, action);
+                }
             }
             if let Some(index) = close {
                 self.ask_close(&ctx, index);
@@ -3638,7 +3643,7 @@ impl Rectangle {
             if let Some((index, editor)) = edit_file {
                 self.open_file_editor(&ctx, index, editor);
             }
-            if let Some((index, action)) = pane_action {
+            if let Some((index, action)) = pane_action.or(tab_action) {
                 self.apply_tab_action(&ctx, index, action);
             }
             if let Some((id, pos)) = dropped_tab
@@ -4364,6 +4369,11 @@ impl Rectangle {
         match action {
             TabAction::Select => {}
             TabAction::PasteImage => {
+                ctx.memory_mut(|memory| {
+                    if let Some(id) = memory.focused() {
+                        memory.surrender_focus(id);
+                    }
+                });
                 tab.captured = true;
                 tab.start_image_paste(ctx, true);
             }
@@ -4673,7 +4683,8 @@ impl Rectangle {
             });
             if !block_input
                 && interactive
-                && (!tab.input(ctx, rect, events) || !tab.poll_clipboard(ctx, ui.input(|i| i.focused)))
+                && (!tab.input(ctx, rect, events)
+                    || !tab.poll_clipboard(ctx, ui.input(|i| i.focused)))
             {
                 tab.close();
                 tab.error = Some("The remote input channel stopped responding.".into());
