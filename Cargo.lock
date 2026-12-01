@@ -2126,8 +2126,9 @@ dependencies = [
 
 [[package]]
 name = "rectangle"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
+ "arboard",
  "cpal",
  "eframe",
  "flate2",

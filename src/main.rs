@@ -129,6 +129,7 @@ enum TabAction {
     Close,
     Rename,
     Clone,
+    PasteImage,
     Snap(Option<Snap>),
     Park,
     Mute,
@@ -445,6 +446,9 @@ struct Tab {
     clipboard_error: Option<&'static str>,
     copy_until: Option<Instant>,
     paste_pending: bool,
+    text_paste_key: bool,
+    image_paste: Option<std::sync::mpsc::Receiver<std::io::Result<bool>>>,
+    image_paste_error: Option<String>,
     paste_canceled: bool,
     memory: Option<memory::Meter>,
     memory_failed: bool,
@@ -576,6 +580,10 @@ impl Tab {
         self.sizing = resize::Sizing::default();
         self.audio = None;
         self.clipboard = None;
+        self.image_paste = None;
+        self.image_paste_error = None;
+        self.paste_pending = false;
+        self.text_paste_key = false;
         self.memory = None;
         self.session = None;
         self.texture = None;
@@ -590,6 +598,8 @@ impl Tab {
         self.clipboard = None;
         self.copy_until = None;
         self.paste_pending = false;
+        self.text_paste_key = false;
+        self.paste_canceled = true;
         if self.buttons != 0
             && let Some(session) = &self.session
         {
@@ -709,7 +719,7 @@ impl Tab {
             .send(rfb::pointer(buttons, x, y), droppable)
     }
 
-    fn input(&mut self, rect: Rect, events: Vec<Event>) -> bool {
+    fn input(&mut self, ctx: &egui::Context, rect: Rect, events: Vec<Event>) -> bool {
         for event in events {
             let activity = match &event {
                 Event::PointerMoved(pos) => rect.contains(*pos),
@@ -797,16 +807,36 @@ impl Tab {
                     })
                 }
                 Event::Paste(text) if self.captured => {
-                    if !self.paste_pending {
+                    self.text_paste_key = true;
+                    if !self.paste_pending && self.image_paste.is_none() {
                         if text.len() > clipboard::LIMIT {
                             self.clipboard_error = Some("Clipboard text is over 1 MiB.");
                         } else if self.clipboard.as_ref().is_some_and(|clip| clip.paste(text)) {
                             self.paste_pending = true;
                             self.paste_canceled = false;
                             self.clipboard_error = None;
+                            self.image_paste_error = None;
                         } else {
                             self.clipboard_error = Some("Clipboard paste is unavailable.");
                         }
+                    }
+                    true
+                }
+                Event::Key {
+                    key: key @ (Key::V | Key::Paste | Key::Insert),
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => {
+                    let text_paste = std::mem::take(&mut self.text_paste_key);
+                    // egui-winit consumes the press and emits Paste only when it reads text.
+                    if self.captured
+                        && !text_paste
+                        && (key == Key::Paste
+                            || (key == Key::V && modifiers.command)
+                            || (cfg!(windows) && key == Key::Insert && modifiers.shift))
+                    {
+                        self.start_image_paste(ctx, false);
                     }
                     true
                 }
@@ -863,7 +893,55 @@ impl Tab {
         )
     }
 
+    fn start_image_paste(&mut self, ctx: &egui::Context, report_empty: bool) {
+        if self.paste_pending || self.image_paste.is_some() {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        self.last_input = Some(Instant::now());
+        self.paste_canceled = false;
+        self.image_paste_error = None;
+        match clipboard::paste_image(
+            self.connection.clone(),
+            session.token.clone(),
+            self.clipboard_view(),
+            report_empty,
+            ctx.clone(),
+        ) {
+            Ok(request) => self.image_paste = Some(request),
+            Err(error) => self.image_paste_error = Some(error.to_string()),
+        }
+    }
+
+    fn clipboard_view(&self) -> Option<String> {
+        self.agent_owner.map(|_| {
+            self.file_editor.map_or_else(
+                || self.agent_view.command().to_owned(),
+                |display| format!("edit{display}"),
+            )
+        })
+    }
+
     fn poll_clipboard(&mut self, ctx: &egui::Context, focused: bool) -> bool {
+        if let Some(request) = &self.image_paste {
+            let result = match request.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(std::io::Error::other("Image paste was interrupted.")))
+                }
+            };
+            if let Some(result) = result {
+                self.image_paste = None;
+                match result {
+                    Ok(true) if !self.paste_canceled && self.captured && focused => {
+                        return self.shortcut(b'v');
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.image_paste_error = Some(error.to_string()),
+                }
+            }
+        }
         let Some(clip) = &self.clipboard else {
             return true;
         };
@@ -4219,6 +4297,17 @@ impl Rectangle {
                     action = Some(TabAction::Clone);
                     ui.close();
                 }
+                if tab.agent_view != AgentView::Files
+                    && ui
+                        .add_enabled(
+                            ready && tab.ran && tab.session.is_some(),
+                            egui::Button::new("Paste image"),
+                        )
+                        .clicked()
+                {
+                    action = Some(TabAction::PasteImage);
+                    ui.close();
+                }
                 if ui.button("Rename tab").clicked() {
                     action = Some(TabAction::Rename);
                     ui.close();
@@ -4247,7 +4336,11 @@ impl Rectangle {
     }
 
     fn apply_tab_action(&mut self, ctx: &egui::Context, index: usize, action: TabAction) {
-        if matches!(action, TabAction::Select | TabAction::Navigate(_)) && index < self.tabs.len() {
+        if matches!(
+            action,
+            TabAction::Select | TabAction::Navigate(_) | TabAction::PasteImage
+        ) && index < self.tabs.len()
+        {
             if self.home || self.active != index {
                 self.select_tab(index);
             }
@@ -4270,6 +4363,10 @@ impl Rectangle {
         };
         match action {
             TabAction::Select => {}
+            TabAction::PasteImage => {
+                tab.captured = true;
+                tab.start_image_paste(ctx, true);
+            }
             TabAction::Close => self.ask_close(ctx, index),
             TabAction::Rename => {
                 tab.blur();
@@ -4404,6 +4501,9 @@ impl Rectangle {
         layout_ready: bool,
     ) {
         tab.page_rect = None;
+        if !interactive && tab.image_paste.is_some() {
+            tab.paste_canceled = true;
+        }
         if interactive
             && tab.sizing.presented()
             && tab.texture.is_some()
@@ -4412,12 +4512,7 @@ impl Rectangle {
             && let Some(session) = &tab.session
         {
             let repaint = ctx.clone();
-            let view = tab.agent_owner.map(|_| {
-                tab.file_editor.map_or_else(
-                    || tab.agent_view.command().to_owned(),
-                    |display| format!("edit{display}"),
-                )
-            });
+            let view = tab.clipboard_view();
             match clipboard::Clipboard::start_view(
                 tab.connection.host.trim(),
                 tab.connection.key.as_deref(),
@@ -4526,7 +4621,7 @@ impl Rectangle {
             };
             tab.page_rect = Some(rect);
             design::display(ui, texture.id(), rect);
-            if let Some(error) = tab.clipboard_error {
+            if let Some(error) = tab.image_paste_error.as_deref().or(tab.clipboard_error) {
                 ui.painter().with_clip_rect(pane).text(
                     pane.left_bottom() + Vec2::new(8.0, -8.0),
                     egui::Align2::LEFT_BOTTOM,
@@ -4578,7 +4673,7 @@ impl Rectangle {
             });
             if !block_input
                 && interactive
-                && (!tab.input(rect, events) || !tab.poll_clipboard(ctx, ui.input(|i| i.focused)))
+                && (!tab.input(ctx, rect, events) || !tab.poll_clipboard(ctx, ui.input(|i| i.focused)))
             {
                 tab.close();
                 tab.error = Some("The remote input channel stopped responding.".into());

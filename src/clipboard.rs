@@ -5,12 +5,83 @@ use std::{
     process::{Child, Stdio},
     sync::{
         Arc, Mutex,
-        mpsc::{self, SyncSender},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread,
 };
 
 pub const LIMIT: usize = 1024 * 1024;
+
+const IMAGE_BYTE_LIMIT: usize = 40 * 1024 * 1024;
+const IMAGE_PIXEL_LIMIT: usize = 16 * 1024 * 1024;
+
+fn encode_image(image: arboard::ImageData<'_>) -> io::Result<Vec<u8>> {
+    use image::ImageEncoder;
+
+    let Some(pixels) = image.width.checked_mul(image.height) else {
+        return Err(io::Error::other("Clipboard image is too large."));
+    };
+    if pixels == 0 || pixels > IMAGE_PIXEL_LIMIT || image.bytes.len() != pixels * 4 {
+        return Err(io::Error::other("Clipboard image is too large or invalid."));
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &image.bytes,
+            image.width as u32,
+            image.height as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(io::Error::other)?;
+    if png.len() > IMAGE_BYTE_LIMIT {
+        return Err(io::Error::other("Clipboard image is over 40 MiB."));
+    }
+    Ok(png)
+}
+
+pub fn paste_image(
+    connection: crate::Connection,
+    token: String,
+    view: Option<String>,
+    report_empty: bool,
+    ctx: eframe::egui::Context,
+) -> io::Result<Receiver<io::Result<bool>>> {
+    let (send, receive) = mpsc::channel();
+    thread::Builder::new().name("rectangle-image-paste".into()).spawn(move || {
+        let result = (|| {
+            let mut clipboard = arboard::Clipboard::new().map_err(io::Error::other)?;
+            let image = match clipboard.get_image() {
+                Ok(image) => image,
+                Err(arboard::Error::ContentNotAvailable) if !report_empty => return Ok(false),
+                Err(arboard::Error::ContentNotAvailable) => {
+                    return Err(io::Error::other("The clipboard does not contain an image."));
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            let png = encode_image(image)?;
+            drop(clipboard);
+            let request = if let Some(view) = view {
+                format!("agent-clipboard-image {token} {view}")
+            } else {
+                format!("clipboard-image {token}")
+            };
+            let response = crate::saved::run_with_input(
+                connection.host.trim(),
+                connection.key.as_deref(),
+                &request,
+                Some(png),
+                || {},
+            )?.recv().map_err(io::Error::other)??;
+            if response.trim() != "OK" {
+                return Err(io::Error::other("The server did not confirm the image paste."));
+            }
+            Ok(true)
+        })();
+        let _ = send.send(result);
+        ctx.request_repaint();
+    })?;
+    Ok(receive)
+}
 
 #[derive(Default)]
 pub struct Update {
@@ -150,6 +221,24 @@ fn read_event(input: &mut impl Read) -> io::Result<ClipboardEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_transparent_pixels_without_changing_colors() {
+        let rgba = [12, 34, 56, 255, 78, 90, 123, 42];
+        let png = encode_image(arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: (&rgba[..]).into(),
+        })
+        .unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().as_raw(), &rgba);
+        assert!(encode_image(arboard::ImageData {
+            width: usize::MAX,
+            height: 2,
+            bytes: (&[][..]).into(),
+        })
+        .is_err());
+    }
 
     #[test]
     fn preserves_unicode_and_rejects_oversized_messages() {
