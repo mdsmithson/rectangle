@@ -22,6 +22,35 @@ pub struct Pane {
     pub title: String,
     pub snap: Option<String>,
     pub display: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached: Option<DetachedSettings>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedSettings {
+    pub size: [u32; 2],
+    pub hide_tab_bar: bool,
+}
+
+impl DetachedSettings {
+    pub const MIN_SIZE: [u32; 2] = [300, 220];
+    const MAX_SIZE: u32 = 16384;
+
+    pub fn valid(self) -> bool {
+        self.size
+            .iter()
+            .zip(Self::MIN_SIZE)
+            .all(|(&size, minimum)| (minimum..=Self::MAX_SIZE).contains(&size))
+    }
+}
+
+impl Default for DetachedSettings {
+    fn default() -> Self {
+        Self {
+            size: [960, 640],
+            hide_tab_bar: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +117,7 @@ impl State {
         for pane in layout.tabs.iter().chain(&layout.minimized) {
             if !saved::valid_id(&pane.key.profile)
                 || pane.key.host.len() > 254
+                || pane.detached.is_some_and(|window| !window.valid())
                 || !matches!(
                     pane.key.view.as_str(),
                     "main" | "freebuff" | "codex" | "files" | "sh" | "browser" | "edit"
@@ -173,6 +203,7 @@ impl Rectangle {
             title: tab.title.clone(),
             snap: tab.snap.map(|snap| snap.code().into()),
             display: tab.file_editor,
+            detached: tab.detached.as_ref().map(|window| window.settings),
         })
     }
 
@@ -230,6 +261,7 @@ impl Rectangle {
         let actual = self
             .tabs
             .get(self.active)
+            .filter(|tab| tab.detached.is_none())
             .and_then(|tab| self.workspace_key(tab))
             .filter(|key| tabs.iter().any(|pane| &pane.key == key));
         let active = if self.workspace_state.focus_pending {
@@ -493,7 +525,8 @@ impl Rectangle {
                     })
                 });
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == *id) {
-                    tab.snap = snap;
+                    tab.detached = pane.detached.map(crate::DetachedWindow::new);
+                    tab.snap = snap.filter(|_| tab.detached.is_none());
                     if tab.agent_owner.is_some() {
                         tab.title = pane.title;
                     }
@@ -526,11 +559,10 @@ impl Rectangle {
                 self.active = index;
             }
             if self.workspace_state.focus_pending {
-                if let Some(index) = self
-                    .tabs
-                    .iter()
-                    .position(|tab| self.workspace_key(tab).as_ref() == layout.active.as_ref())
-                {
+                if let Some(index) = self.tabs.iter().position(|tab| {
+                    tab.detached.is_none()
+                        && self.workspace_key(tab).as_ref() == layout.active.as_ref()
+                }) {
                     self.active = index;
                     if !layout.home {
                         self.home = false;
@@ -554,6 +586,7 @@ impl Rectangle {
                 }
             }
         }
+        self.select_docked_fallback();
     }
 }
 
@@ -573,6 +606,7 @@ mod tests {
             title: letter.to_string(),
             snap: snap.map(|snap| snap.code().into()),
             display: None,
+            detached: None,
         }
     }
 
@@ -641,6 +675,44 @@ mod tests {
         app.select_tab(0);
         app.restore_workspace_tick(&egui::Context::default());
         assert_eq!(app.tabs[app.active].id, 1);
+    }
+
+    #[test]
+    fn restores_a_detached_tab_with_its_window_size_and_hidden_bar() {
+        let mut pane = pane('a', None);
+        pane.detached = Some(DetachedSettings {
+            size: [1120, 720],
+            hide_tab_bar: true,
+        });
+        let stored = layout(vec![pane.clone()], Vec::new(), None);
+        let mut app = Rectangle {
+            host: pane.key.host.clone(),
+            tabs: vec![Tab {
+                id: 1,
+                title: pane.title.clone(),
+                profile: Some(pane.key.profile.clone()),
+                connection: Connection {
+                    host: pane.key.host.clone(),
+                    key: None,
+                },
+                snap: Some(Snap::Left),
+                ..Default::default()
+            }],
+            workspace_state: State {
+                remaining: stored.tabs.clone(),
+                layout: Some(stored),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        app.restore_workspace_tick(&egui::Context::default());
+        let window = app.tabs[0].detached.as_ref().unwrap();
+        assert_eq!(window.initial_size, [1120, 720]);
+        assert!(window.settings.hide_tab_bar);
+        assert!(app.tabs[0].snap.is_none());
+        let snapshot = app.workspace_snapshot();
+        assert!(snapshot.home && snapshot.active.is_none());
+        assert_eq!(snapshot.tabs, vec![pane]);
     }
 
     #[test]
@@ -881,6 +953,7 @@ mod tests {
             title: "Agent".into(),
             snap: Some("left".into()),
             display: None,
+            detached: None,
         };
         let layout = Layout {
             version: 1,
@@ -889,7 +962,11 @@ mod tests {
             active: Some(key),
             tabs: vec![pane.clone()],
             minimized: vec![Pane {
-                snap: Some("right".into()),
+                snap: None,
+                detached: Some(DetachedSettings {
+                    size: [1138, 731],
+                    hide_tab_bar: true,
+                }),
                 ..pane
             }],
         };
