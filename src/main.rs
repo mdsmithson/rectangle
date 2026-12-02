@@ -1206,7 +1206,13 @@ impl Rectangle {
         }
     }
 
-    fn resume_parked(&mut self, ctx: &egui::Context, backend: Backend, entry: saved::Parked, takeover: bool) {
+    fn resume_parked(
+        &mut self,
+        ctx: &egui::Context,
+        backend: Backend,
+        entry: saved::Parked,
+        takeover: bool,
+    ) {
         self.unminimize_workspace(
             &self.connection(backend).host,
             entry.profile.as_deref().unwrap_or(&entry.token),
@@ -1872,7 +1878,9 @@ impl Rectangle {
             }),
             Job::OpenSaved(backend, entry, slot, true)
                 if result.as_ref().is_err_and(|error| {
-                    error.to_string().contains("Invalid Rectangle display resolution.")
+                    error
+                        .to_string()
+                        .contains("Invalid Rectangle display resolution.")
                 }) =>
             {
                 self.request(
@@ -1902,9 +1910,10 @@ impl Rectangle {
                         } else {
                             self.select_tab(index);
                         }
-                    } else if let Some(mut parked) = list.into_iter().find(|item| {
-                        item.profile.as_deref().unwrap_or(&item.token) == entry.id
-                    }) {
+                    } else if let Some(mut parked) = list
+                        .into_iter()
+                        .find(|item| item.profile.as_deref().unwrap_or(&item.token) == entry.id)
+                    {
                         parked.profile = Some(entry.id);
                         let count = self.tabs.len();
                         self.resume_parked(ctx, backend, parked, takeover);
@@ -3203,7 +3212,8 @@ impl Rectangle {
             .map(|tab| tab.id)
             .collect();
         for tab in &mut self.tabs {
-            if tab.session.is_some() && tab.agent_owner.is_some_and(|id| disconnected.contains(&id)) {
+            if tab.session.is_some() && tab.agent_owner.is_some_and(|id| disconnected.contains(&id))
+            {
                 tab.close();
                 tab.error = Some("The owning tab disconnected.".into());
             }
@@ -4611,12 +4621,18 @@ impl Rectangle {
     }
 
     fn detached_windows(&mut self, ctx: &egui::Context) {
-        let main_bounds = ctx.input(|input| input.viewport().inner_rect)
+        let main_bounds = ctx
+            .input(|input| input.viewport().inner_rect)
             .map(|rect| rect * ctx.pixels_per_point());
         let blocked = self.job.is_some() || self.dialog.is_some() || self.settings_edit.is_some();
         let mut actions = Vec::new();
         let mut editors = Vec::new();
-        for (index, tab) in self.tabs.iter_mut().enumerate().filter(|(_, tab)| tab.detached) {
+        for (index, tab) in self
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, tab)| tab.detached)
+        {
             let viewport = Self::floating_viewport(tab.id);
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("{} · Rectangle", tab.title))
@@ -4632,7 +4648,12 @@ impl Rectangle {
                     }
                 }
                 let (mut action, drop, _) = Self::tab_header(
-                    ui, tab, true, blocked, !blocked, &mut self.dragging_detached,
+                    ui,
+                    tab,
+                    true,
+                    blocked,
+                    !blocked,
+                    &mut self.dragging_detached,
                 );
                 if let Some((_, point)) = drop
                     && let Some(inner) = ui.input(|input| input.viewport().inner_rect)
@@ -5029,8 +5050,15 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = Rectangle {
             tabs: vec![
-                Tab { id: 1, snap: Some(Snap::Left), ..Default::default() },
-                Tab { id: 2, ..Default::default() },
+                Tab {
+                    id: 1,
+                    snap: Some(Snap::Left),
+                    ..Default::default()
+                },
+                Tab {
+                    id: 2,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };

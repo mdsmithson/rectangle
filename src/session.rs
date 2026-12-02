@@ -405,13 +405,18 @@ impl Session {
                     .collect();
                 let mut state = display.lock().unwrap();
                 state.frame = None;
-                state.error = Some(if detail.lines().any(|line| line == "Another computer opened this tab.") {
-                    "Another computer opened this tab.".into()
-                } else if detail.trim().is_empty() {
-                    error.to_string()
-                } else {
-                    format!("{error}\n{}", detail.trim())
-                });
+                state.error = Some(
+                    if detail
+                        .lines()
+                        .any(|line| line == "Another computer opened this tab.")
+                    {
+                        "Another computer opened this tab.".into()
+                    } else if detail.trim().is_empty() {
+                        error.to_string()
+                    } else {
+                        format!("{error}\n{}", detail.trim())
+                    },
+                );
                 drop(state);
                 repaint();
             }
