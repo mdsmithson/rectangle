@@ -3916,7 +3916,7 @@ impl Rectangle {
                                                     ui.add_enabled_ui(
                                                         !block_input && self.job.is_none(),
                                                         |ui| {
-                                                            ui.menu_button("⋯", |ui| {
+                                                            ui.menu_button("...", |ui| {
                                                                 if ui.button("Delete").clicked() {
                                                                     forget = Some(entry.clone());
                                                                     ui.close();
@@ -4685,7 +4685,7 @@ impl Rectangle {
                     .anchor(egui::Align2::RIGHT_TOP, [-6.0, 6.0])
                     .order(egui::Order::Foreground)
                     .show(&child, |ui| {
-                        ui.menu_button("⋯", |ui| {
+                        ui.menu_button("...", |ui| {
                             if ui
                                 .checkbox(&mut window.settings.hide_tab_bar, "Hide Tab bar")
                                 .changed()
