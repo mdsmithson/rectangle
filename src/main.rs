@@ -3916,7 +3916,7 @@ impl Rectangle {
                                                     ui.add_enabled_ui(
                                                         !block_input && self.job.is_none(),
                                                         |ui| {
-                                                            ui.menu_button("...", |ui| {
+                                                            ui.menu_button("⋯", |ui| {
                                                                 if ui.button("Delete").clicked() {
                                                                     forget = Some(entry.clone());
                                                                     ui.close();
