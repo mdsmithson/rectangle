@@ -54,6 +54,15 @@ sessions="$config/sessions"
 park_lock() { exec 7>"$config/parked.lock"; flock -x 7; }
 park_unlock() { exec 7>&-; }
 metadata_lock() { exec 8>"$config/saved.lock"; flock -x 8; }
+# BusyBox flock supports nonblocking locks but has no -w option.
+wait_for_lock() {
+    lock_attempts=$2
+    until flock -n "$1"; do
+        lock_attempts=$((lock_attempts - 1))
+        [ "$lock_attempts" -gt 0 ] || return 1
+        sleep .1
+    done
+}
 valid_memory_mib() {
     case $1 in ''|0*|*[!0-9]*) return 1 ;; esac
     [ "${#1}" -le 7 ] && [ "$1" -ge 256 ] && [ "$1" -le 1048576 ]
@@ -308,7 +317,10 @@ except (OSError, ValueError, subprocess.SubprocessError) as error:
             [ -d "$sessions/$token" ] || { echo 'This session is no longer available.' >&2; exit 1; }
             # Serialize claims while the parking lock is temporarily released.
             exec 6>"$config/attach-$token.lock"
-            flock -w 12 6 || exit 1
+            wait_for_lock 6 120 || {
+                echo 'Another computer is connecting to this tab. Try again.' >&2
+                exit 1
+            }
         fi
         park_lock
         was_parked=true
@@ -357,7 +369,7 @@ except (OSError, ValueError, subprocess.SubprocessError) as error:
             fi
             touch "$reservation/handoff"
             park_unlock
-            if ! flock -w 10 9; then
+            if ! wait_for_lock 9 100; then
                 rm -f -- "$reservation/handoff"
                 echo 'The previous connection is still closing. Try again.' >&2
                 exit 1
