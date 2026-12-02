@@ -411,7 +411,7 @@ struct Tab {
     preferences: preferences::State,
     navigation: Option<navigation::Navigation>,
     page_rect: Option<Rect>,
-    detached: bool,
+    detached: Option<DetachedWindow>,
     preview: Option<preview::Preview>,
     agent_port: Option<u16>,
     codex: bool,
@@ -455,6 +455,20 @@ struct Tab {
     paste_canceled: bool,
     memory: Option<memory::Meter>,
     memory_failed: bool,
+}
+
+struct DetachedWindow {
+    initial_size: [u32; 2],
+    settings: workspace::DetachedSettings,
+}
+
+impl DetachedWindow {
+    fn new(settings: workspace::DetachedSettings) -> Self {
+        Self {
+            initial_size: settings.size,
+            settings,
+        }
+    }
 }
 
 fn main() -> eframe::Result {
@@ -1558,8 +1572,12 @@ impl Rectangle {
     }
 
     fn select_docked_fallback(&mut self) {
-        if self.tabs.get(self.active).is_none_or(|tab| tab.detached) {
-            if let Some(index) = self.tabs.iter().position(|tab| !tab.detached) {
+        if self
+            .tabs
+            .get(self.active)
+            .is_none_or(|tab| tab.detached.is_some())
+        {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.detached.is_none()) {
                 self.active = index;
             } else {
                 self.home = true;
@@ -1899,7 +1917,7 @@ impl Rectangle {
                             && tab.profile.as_deref() == Some(&entry.id)
                             && tab.session.is_some()
                     }) {
-                        if self.tabs[index].detached {
+                        if self.tabs[index].detached.is_some() {
                             ctx.send_viewport_cmd_to(
                                 Self::floating_viewport(self.tabs[index].id),
                                 egui::ViewportCommand::Focus,
@@ -3393,7 +3411,7 @@ impl Rectangle {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (index, tab) in self.tabs.iter().enumerate() {
-                                if tab.detached || (pane_headers && tab.snap.is_some()) {
+                                if tab.detached.is_some() || (pane_headers && tab.snap.is_some()) {
                                     continue;
                                 }
                                 let (action, drop, header) = Self::tab_header(
@@ -4032,7 +4050,7 @@ impl Rectangle {
                 ui.make_persistent_id((tab.id, "tab detach")),
                 Sense::click(),
             )
-            .on_hover_text(if tab.detached {
+            .on_hover_text(if tab.detached.is_some() {
                 "Move this tab back to the main window"
             } else {
                 "Detach this tab into its own window"
@@ -4067,7 +4085,7 @@ impl Rectangle {
             )
             .on_hover_text(format!(
                 "{label}\n{ram}\n{} Right-click for tab options.",
-                if tab.detached {
+                if tab.detached.is_some() {
                     "Drag this tab onto the main window to reattach."
                 } else {
                     "Drag to snap."
@@ -4125,7 +4143,7 @@ impl Rectangle {
                 .rect_filled(detach_rect, 5, visuals.widgets.active.weak_bg_fill);
         }
         let center = detach_rect.center();
-        let direction = if tab.detached { -1.0 } else { 1.0 };
+        let direction = if tab.detached.is_some() { -1.0 } else { 1.0 };
         ui.painter().add(egui::Shape::convex_polygon(
             vec![
                 center + Vec2::new(-4.0, -2.5 * direction),
@@ -4436,7 +4454,10 @@ impl Rectangle {
         if matches!(
             action,
             TabAction::Select | TabAction::Navigate(_) | TabAction::PasteImage
-        ) && self.tabs.get(index).is_some_and(|tab| !tab.detached)
+        ) && self
+            .tabs
+            .get(index)
+            .is_some_and(|tab| tab.detached.is_none())
         {
             if self.home || self.active != index {
                 self.select_tab(index);
@@ -4484,7 +4505,7 @@ impl Rectangle {
             }
             TabAction::Snap(snap) => {
                 let id = tab.id;
-                if tab.detached {
+                if tab.detached.is_some() {
                     self.toggle_detached(ctx, index);
                 }
                 self.snap_tab(id, snap);
@@ -4605,9 +4626,13 @@ impl Rectangle {
     fn toggle_detached(&mut self, ctx: &egui::Context, index: usize) {
         let tab = &mut self.tabs[index];
         tab.blur();
-        tab.detached = !tab.detached;
+        tab.detached = if tab.detached.is_some() {
+            None
+        } else {
+            Some(DetachedWindow::new(workspace::DetachedSettings::default()))
+        };
         tab.snap = None;
-        if tab.detached {
+        if tab.detached.is_some() {
             if self.address_tab == Some(tab.id) {
                 self.address_tab = None;
             }
@@ -4627,17 +4652,15 @@ impl Rectangle {
         let blocked = self.job.is_some() || self.dialog.is_some() || self.settings_edit.is_some();
         let mut actions = Vec::new();
         let mut editors = Vec::new();
-        for (index, tab) in self
-            .tabs
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, tab)| tab.detached)
-        {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(window) = &tab.detached else {
+                continue;
+            };
             let viewport = Self::floating_viewport(tab.id);
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("{} · Rectangle", tab.title))
-                .with_inner_size([960.0, 640.0])
-                .with_min_inner_size([300.0, 220.0]);
+                .with_inner_size(window.initial_size.map(|size| size as f32))
+                .with_min_inner_size(workspace::DetachedSettings::MIN_SIZE.map(|size| size as f32));
             ctx.show_viewport_immediate(viewport, builder, |ui, _| {
                 let child = ui.ctx().clone();
                 let close = ui.input(|input| input.viewport().close_requested());
@@ -4647,25 +4670,57 @@ impl Rectangle {
                         actions.push((index, TabAction::Close));
                     }
                 }
-                let (mut action, drop, _) = Self::tab_header(
-                    ui,
-                    tab,
-                    true,
-                    blocked,
-                    !blocked,
-                    &mut self.dragging_detached,
-                );
-                if let Some((_, point)) = drop
-                    && let Some(inner) = ui.input(|input| input.viewport().inner_rect)
-                    && !child.content_rect().contains(point)
-                    && main_bounds.is_some_and(|bounds| {
-                        bounds.contains((inner.min + point.to_vec2()) * child.pixels_per_point())
-                    })
-                {
-                    action = Some(TabAction::ToggleDetached);
+                let window = tab.detached.as_mut().unwrap();
+                if let Some(inner) = ui.input(|input| input.viewport().inner_rect) {
+                    let size = [inner.width().round() as u32, inner.height().round() as u32];
+                    let measured = workspace::DetachedSettings {
+                        size,
+                        ..window.settings
+                    };
+                    if measured.valid() {
+                        window.settings = measured;
+                    }
                 }
-                if let Some(action) = action {
-                    actions.push((index, action));
+                let menu = egui::Area::new(egui::Id::new(("detached options", tab.id)))
+                    .anchor(egui::Align2::RIGHT_TOP, [-6.0, 6.0])
+                    .order(egui::Order::Foreground)
+                    .show(&child, |ui| {
+                        ui.menu_button("...", |ui| {
+                            if ui
+                                .checkbox(&mut window.settings.hide_tab_bar, "Hide Tab bar")
+                                .changed()
+                            {
+                                ui.close();
+                            }
+                        })
+                    });
+                let menu_active = menu.inner.inner.is_some()
+                    || child
+                        .pointer_hover_pos()
+                        .is_some_and(|pos| menu.response.rect.contains(pos));
+                let blocked = blocked || menu_active;
+                if !window.settings.hide_tab_bar {
+                    let (mut action, drop, _) = Self::tab_header(
+                        ui,
+                        tab,
+                        true,
+                        blocked,
+                        !blocked,
+                        &mut self.dragging_detached,
+                    );
+                    if let Some((_, point)) = drop
+                        && let Some(inner) = ui.input(|input| input.viewport().inner_rect)
+                        && !child.content_rect().contains(point)
+                        && main_bounds.is_some_and(|bounds| {
+                            bounds
+                                .contains((inner.min + point.to_vec2()) * child.pixels_per_point())
+                        })
+                    {
+                        action = Some(TabAction::ToggleDetached);
+                    }
+                    if let Some(action) = action {
+                        actions.push((index, action));
+                    }
                 }
                 if tab.agent_view == AgentView::Files
                     && let Some(session) = &tab.session
@@ -4747,7 +4802,12 @@ impl Rectangle {
                 Err(_) => tab.clipboard_error = Some("Could not open the clipboard connection."),
             }
         }
-        if let Some(port) = tab.agent_port {
+        if let Some(port) = tab.agent_port
+            && !tab
+                .detached
+                .as_ref()
+                .is_some_and(|window| window.settings.hide_tab_bar)
+        {
             ui.label(
                 RichText::new(format!(
                     "{} · {} · TCP {port}",
@@ -5063,12 +5123,12 @@ mod tests {
             ..Default::default()
         };
         app.toggle_detached(&ctx, 0);
-        assert!(app.tabs[0].detached && app.tabs[0].snap.is_none());
+        assert!(app.tabs[0].detached.is_some() && app.tabs[0].snap.is_none());
         assert_eq!(app.active, 1);
         app.toggle_detached(&ctx, 1);
         assert!(app.home);
         app.toggle_detached(&ctx, 0);
-        assert!(!app.tabs[0].detached && !app.home);
+        assert!(app.tabs[0].detached.is_none() && !app.home);
         assert_eq!(app.tabs[app.active].id, 1);
     }
 
