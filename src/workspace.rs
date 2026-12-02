@@ -336,7 +336,7 @@ impl Rectangle {
                 .iter()
                 .find(|entry| entry.profile.as_deref().unwrap_or(&entry.token) == pane.key.profile)
             {
-                self.resume_parked_with_focus(ctx, backend, entry.clone(), false);
+                self.resume_parked_with_focus(ctx, backend, entry.clone(), false, false);
             } else if let Some(entry) = entries.iter().find(|entry| entry.id == pane.key.profile) {
                 self.workspace_state.saved.push_back((
                     backend,

@@ -48,6 +48,7 @@ struct Rectangle {
     preference_writes: preferences::Writes,
     agent_images: Vec<images::AgentImage>,
     dragging_tab: Option<u64>,
+    dragging_detached: Option<u64>,
     parked: Vec<saved::Parked>,
     startup: Vec<(Backend, Connection, startup::Host)>,
     secondary: Connection,
@@ -130,6 +131,7 @@ enum TabAction {
     Rename,
     Clone,
     PasteImage,
+    ToggleDetached,
     Snap(Option<Snap>),
     Park,
     Mute,
@@ -288,7 +290,7 @@ enum Job {
     CloneTab(Backend),
     List(Backend),
     ParkedList(Backend),
-    OpenSaved(Backend, saved::Entry, Option<Snap>),
+    OpenSaved(Backend, saved::Entry, Option<Snap>, bool),
     PrepareAgentMedia(Backend, saved::Entry, Option<Snap>),
     Park(u64, Backend, bool),
     StopParked(Backend),
@@ -409,6 +411,7 @@ struct Tab {
     preferences: preferences::State,
     navigation: Option<navigation::Navigation>,
     page_rect: Option<Rect>,
+    detached: bool,
     preview: Option<preview::Preview>,
     agent_port: Option<u16>,
     codex: bool,
@@ -1191,7 +1194,7 @@ impl Rectangle {
             let mut parked = result.parked.unwrap_or_default();
             parked.sort_by_key(|entry| (entry.expires, entry.token.clone()));
             for entry in parked {
-                self.resume_parked_with_focus(ctx, backend, entry, focus);
+                self.resume_parked_with_focus(ctx, backend, entry, focus, false);
                 errors.extend(self.error.take());
             }
             if focus && let Some(index) = self.tabs.iter().position(|tab| tab.snap.is_some()) {
@@ -1203,7 +1206,7 @@ impl Rectangle {
         }
     }
 
-    fn resume_parked(&mut self, ctx: &egui::Context, backend: Backend, entry: saved::Parked) {
+    fn resume_parked(&mut self, ctx: &egui::Context, backend: Backend, entry: saved::Parked, takeover: bool) {
         self.unminimize_workspace(
             &self.connection(backend).host,
             entry.profile.as_deref().unwrap_or(&entry.token),
@@ -1211,7 +1214,7 @@ impl Rectangle {
         if !self.workspace_state.applying {
             self.workspace_state.focus_pending = false;
         }
-        self.resume_parked_with_focus(ctx, backend, entry, true);
+        self.resume_parked_with_focus(ctx, backend, entry, true, takeover);
     }
 
     fn resume_parked_with_focus(
@@ -1220,6 +1223,7 @@ impl Rectangle {
         backend: Backend,
         entry: saved::Parked,
         focus: bool,
+        takeover: bool,
     ) {
         let connection = self.connection(backend);
         let volume = settings::tab_volume(
@@ -1227,7 +1231,12 @@ impl Rectangle {
             entry.profile.as_deref().unwrap_or(&entry.token),
         );
         let repaint = ctx.clone();
-        match Session::resume(
+        let resume = if takeover {
+            Session::takeover
+        } else {
+            Session::resume
+        };
+        match resume(
             connection.host.trim(),
             connection.key.as_deref(),
             &entry.token,
@@ -1539,7 +1548,17 @@ impl Rectangle {
                     .saturating_sub(1)
                     .min(self.tabs.len().saturating_sub(1))
             });
-        self.home |= self.tabs.is_empty();
+        self.select_docked_fallback();
+    }
+
+    fn select_docked_fallback(&mut self) {
+        if self.tabs.get(self.active).is_none_or(|tab| tab.detached) {
+            if let Some(index) = self.tabs.iter().position(|tab| !tab.detached) {
+                self.active = index;
+            } else {
+                self.home = true;
+            }
+        }
     }
 
     fn agent_owner_index(&self, index: usize) -> usize {
@@ -1851,7 +1870,20 @@ impl Rectangle {
                     self.place_new_tab(count, slot);
                 }
             }),
-            Job::OpenSaved(backend, entry, slot) => result.and_then(|data| {
+            Job::OpenSaved(backend, entry, slot, true)
+                if result.as_ref().is_err_and(|error| {
+                    error.to_string().contains("Invalid Rectangle display resolution.")
+                }) =>
+            {
+                self.request(
+                    ctx,
+                    Job::OpenSaved(backend, entry, slot, false),
+                    backend,
+                    "parked-list",
+                );
+                Ok(())
+            }
+            Job::OpenSaved(backend, entry, slot, takeover) => result.and_then(|data| {
                 let list = saved::parse_parked(&data)?;
                 if !self.quitting {
                     if let Some(index) = self.tabs.iter().position(|tab| {
@@ -1859,18 +1891,23 @@ impl Rectangle {
                             && tab.profile.as_deref() == Some(&entry.id)
                             && tab.session.is_some()
                     }) {
-                        if let Some(slot) = slot {
+                        if self.tabs[index].detached {
+                            ctx.send_viewport_cmd_to(
+                                Self::floating_viewport(self.tabs[index].id),
+                                egui::ViewportCommand::Focus,
+                            );
+                        } else if let Some(slot) = slot {
                             let id = self.tabs[index].id;
                             self.place_in_vacant_tile(id, slot);
                         } else {
                             self.select_tab(index);
                         }
-                    } else if let Some(parked) = list
-                        .into_iter()
-                        .find(|item| item.profile.as_deref() == Some(&entry.id))
-                    {
+                    } else if let Some(mut parked) = list.into_iter().find(|item| {
+                        item.profile.as_deref().unwrap_or(&item.token) == entry.id
+                    }) {
+                        parked.profile = Some(entry.id);
                         let count = self.tabs.len();
-                        self.resume_parked(ctx, backend, parked);
+                        self.resume_parked(ctx, backend, parked, takeover);
                         self.place_new_tab(count, slot);
                     } else if entry.agent_port.is_some() {
                         let command = format!("agent-prepare-media {}", entry.id);
@@ -2858,6 +2895,7 @@ impl eframe::App for Rectangle {
             self.workspace(ui)
         });
         if !self.quitting {
+            self.detached_windows(ui.ctx());
             self.workspace_state.frozen = false;
             self.persist_workspace();
         }
@@ -3155,8 +3193,20 @@ impl Rectangle {
         if self.quitting {
             return;
         }
-        if let Some(tab) = self.tabs.get_mut(self.active) {
+        for tab in &mut self.tabs {
             tab.poll(&ctx);
+        }
+        let disconnected: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.agent_owner.is_none() && tab.session.is_none())
+            .map(|tab| tab.id)
+            .collect();
+        for tab in &mut self.tabs {
+            if tab.session.is_some() && tab.agent_owner.is_some_and(|id| disconnected.contains(&id)) {
+                tab.close();
+                tab.error = Some("The owning tab disconnected.".into());
+            }
         }
         if !self.quitting {
             self.expire_idle_tabs(&ctx);
@@ -3333,7 +3383,7 @@ impl Rectangle {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (index, tab) in self.tabs.iter().enumerate() {
-                                if pane_headers && tab.snap.is_some() {
+                                if tab.detached || (pane_headers && tab.snap.is_some()) {
                                     continue;
                                 }
                                 let (action, drop, header) = Self::tab_header(
@@ -3571,9 +3621,6 @@ impl Rectangle {
             let Some(tab) = self.tabs.get_mut(index) else {
                 continue;
             };
-            if index != self.active {
-                tab.poll(&ctx);
-            }
             ui.scope_builder(
                 egui::UiBuilder::new().id_salt(tab.id).max_rect(pane),
                 |ui| {
@@ -3780,7 +3827,7 @@ impl Rectangle {
                                             .clicked()
                                         {
                                             let count = self.tabs.len();
-                                            self.resume_parked(ctx, backend, entry.clone());
+                                            self.resume_parked(ctx, backend, entry.clone(), true);
                                             self.place_new_tab(count, slot);
                                         }
                                         if ui
@@ -3914,11 +3961,12 @@ impl Rectangle {
                             }
                         }
                         if let Some(entry) = open {
+                            let command = format!("profile-session {}", entry.id);
                             self.request(
                                 ctx,
-                                Job::OpenSaved(backend, entry, slot),
+                                Job::OpenSaved(backend, entry, slot, true),
                                 backend,
-                                "parked-list",
+                                &command,
                             );
                         }
                         if let Some(entry) = forget {
@@ -3955,18 +4003,30 @@ impl Rectangle {
             .painter()
             .layout_no_wrap(label.clone(), font.clone(), INK);
         let browser = tab.agent_port.is_none();
-        let width = (text.size().x + if browser { 142.0 } else { 70.0 }).min(312.0);
+        let width = (text.size().x + if browser { 166.0 } else { 94.0 }).min(336.0);
         let width = if ui.layout().is_horizontal() {
             width
         } else {
-            width.min(ui.available_width().max(70.0))
+            width.min(ui.available_width().max(94.0))
         };
         let (_, outer) = ui.allocate_space(Vec2::new(width, 29.0));
         let close_rect = Rect::from_center_size(
             Pos2::new(outer.right() - 15.0, outer.center().y),
             Vec2::splat(22.0),
         );
-        let minimize_rect = close_rect.translate(Vec2::new(-24.0, 0.0));
+        let detach_rect = close_rect.translate(Vec2::new(-24.0, 0.0));
+        let minimize_rect = close_rect.translate(Vec2::new(-48.0, 0.0));
+        let detach = ui
+            .interact(
+                detach_rect,
+                ui.make_persistent_id((tab.id, "tab detach")),
+                Sense::click(),
+            )
+            .on_hover_text(if tab.detached {
+                "Move this tab back to the main window"
+            } else {
+                "Detach this tab into its own window"
+            });
         let can_minimize = tab.ran && tab.session.is_some() && ready;
         let minimize = ui
             .interact(
@@ -3983,7 +4043,7 @@ impl Rectangle {
             } else {
                 "Minimize and park this tab"
             });
-        let controls_width = if browser && width >= 142.0 { 69.0 } else { 0.0 };
+        let controls_width = if browser && width >= 166.0 { 69.0 } else { 0.0 };
         let name_rect = Rect::from_min_max(
             outer.min + Vec2::new(controls_width, 0.0),
             Pos2::new(minimize_rect.left() - 3.0, outer.bottom()),
@@ -3996,7 +4056,12 @@ impl Rectangle {
                 Sense::click_and_drag(),
             )
             .on_hover_text(format!(
-                "{label}\n{ram}\nDrag to snap. Right-click for tab options."
+                "{label}\n{ram}\n{} Right-click for tab options.",
+                if tab.detached {
+                    "Drag this tab onto the main window to reattach."
+                } else {
+                    "Drag to snap."
+                }
             ));
         let close = ui
             .interact(
@@ -4015,7 +4080,7 @@ impl Rectangle {
         let visuals = ui.visuals();
         let fill = if selected {
             visuals.selection.bg_fill
-        } else if response.hovered() || close.hovered() || minimize.hovered() {
+        } else if response.hovered() || close.hovered() || detach.hovered() || minimize.hovered() {
             visuals.widgets.hovered.weak_bg_fill
         } else {
             visuals.widgets.inactive.weak_bg_fill
@@ -4045,6 +4110,21 @@ impl Rectangle {
             ui.painter()
                 .rect_filled(minimize_rect, 5, visuals.widgets.active.weak_bg_fill);
         }
+        if detach.hovered() && !block_input {
+            ui.painter()
+                .rect_filled(detach_rect, 5, visuals.widgets.active.weak_bg_fill);
+        }
+        let center = detach_rect.center();
+        let direction = if tab.detached { -1.0 } else { 1.0 };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                center + Vec2::new(-4.0, -2.5 * direction),
+                center + Vec2::new(4.0, -2.5 * direction),
+                center + Vec2::new(0.0, 3.5 * direction),
+            ],
+            INK,
+            egui::Stroke::NONE,
+        ));
         ui.painter().line_segment(
             [
                 minimize_rect.center() - Vec2::new(4.0, 0.0),
@@ -4334,6 +4414,8 @@ impl Rectangle {
             action = None;
         } else if close.clicked() {
             action = Some(TabAction::Close);
+        } else if detach.clicked() {
+            action = Some(TabAction::ToggleDetached);
         } else if minimize.clicked() && can_minimize {
             action = Some(TabAction::Park);
         }
@@ -4344,7 +4426,7 @@ impl Rectangle {
         if matches!(
             action,
             TabAction::Select | TabAction::Navigate(_) | TabAction::PasteImage
-        ) && index < self.tabs.len()
+        ) && self.tabs.get(index).is_some_and(|tab| !tab.detached)
         {
             if self.home || self.active != index {
                 self.select_tab(index);
@@ -4368,6 +4450,7 @@ impl Rectangle {
         };
         match action {
             TabAction::Select => {}
+            TabAction::ToggleDetached => self.toggle_detached(ctx, index),
             TabAction::PasteImage => {
                 ctx.memory_mut(|memory| {
                     if let Some(id) = memory.focused() {
@@ -4391,6 +4474,9 @@ impl Rectangle {
             }
             TabAction::Snap(snap) => {
                 let id = tab.id;
+                if tab.detached {
+                    self.toggle_detached(ctx, index);
+                }
                 self.snap_tab(id, snap);
             }
             TabAction::Park => self.park_tab(ctx, index),
@@ -4498,6 +4584,112 @@ impl Rectangle {
                 let backend = tab.backend;
                 let request = format!("{command} {}", session.token);
                 self.request(ctx, job, backend, &request);
+            }
+        }
+    }
+
+    fn floating_viewport(id: u64) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("Rectangle detached tab", id))
+    }
+
+    fn toggle_detached(&mut self, ctx: &egui::Context, index: usize) {
+        let tab = &mut self.tabs[index];
+        tab.blur();
+        tab.detached = !tab.detached;
+        tab.snap = None;
+        if tab.detached {
+            if self.address_tab == Some(tab.id) {
+                self.address_tab = None;
+            }
+            self.select_docked_fallback();
+        } else {
+            self.dragging_detached = None;
+            self.select_tab(index);
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
+
+    fn detached_windows(&mut self, ctx: &egui::Context) {
+        let main_bounds = ctx.input(|input| input.viewport().inner_rect)
+            .map(|rect| rect * ctx.pixels_per_point());
+        let blocked = self.job.is_some() || self.dialog.is_some() || self.settings_edit.is_some();
+        let mut actions = Vec::new();
+        let mut editors = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate().filter(|(_, tab)| tab.detached) {
+            let viewport = Self::floating_viewport(tab.id);
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("{} · Rectangle", tab.title))
+                .with_inner_size([960.0, 640.0])
+                .with_min_inner_size([300.0, 220.0]);
+            ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+                let child = ui.ctx().clone();
+                let close = ui.input(|input| input.viewport().close_requested());
+                if close {
+                    child.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    if !blocked {
+                        actions.push((index, TabAction::Close));
+                    }
+                }
+                let (mut action, drop, _) = Self::tab_header(
+                    ui, tab, true, blocked, !blocked, &mut self.dragging_detached,
+                );
+                if let Some((_, point)) = drop
+                    && let Some(inner) = ui.input(|input| input.viewport().inner_rect)
+                    && !child.content_rect().contains(point)
+                    && main_bounds.is_some_and(|bounds| {
+                        bounds.contains((inner.min + point.to_vec2()) * child.pixels_per_point())
+                    })
+                {
+                    action = Some(TabAction::ToggleDetached);
+                }
+                if let Some(action) = action {
+                    actions.push((index, action));
+                }
+                if tab.agent_view == AgentView::Files
+                    && let Some(session) = &tab.session
+                    && tab.ran
+                {
+                    if !tab.preferences.ready {
+                        ui.spinner();
+                        ui.label("Loading saved folder…");
+                        return;
+                    }
+                    let pane = ui.available_rect_before_wrap();
+                    let (activity, editor) = tab.explorer.show(
+                        ui,
+                        &tab.connection,
+                        &session.token,
+                        tab.agent_parent_title.as_deref().unwrap_or(&tab.title),
+                        !blocked,
+                        true,
+                        pane,
+                    );
+                    if activity {
+                        tab.last_input = Some(Instant::now());
+                    }
+                    if let Some(editor) = editor {
+                        editors.push((index, editor));
+                    }
+                } else {
+                    Self::browser_pane(ui, &child, tab, blocked, !blocked, true);
+                }
+            });
+        }
+        for (index, editor) in editors {
+            self.open_file_editor(ctx, index, editor);
+        }
+        // Closing a parent can remove several linked tabs, so resolve every action by id.
+        let actions: Vec<_> = actions
+            .into_iter()
+            .map(|(index, action)| (self.tabs[index].id, action))
+            .collect();
+        for (id, action) in actions {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                if matches!(action, TabAction::Close) {
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                }
+                self.apply_tab_action(ctx, index, action);
             }
         }
     }
@@ -4830,6 +5022,26 @@ mod tests {
             TabResolution::MatchHost.target(tile, Some(Vec2::new(7680.0, 4320.0))),
             Resolution(3965, 2230)
         );
+    }
+
+    #[test]
+    fn detaching_releases_the_tile_and_docking_selects_the_same_tab() {
+        let ctx = egui::Context::default();
+        let mut app = Rectangle {
+            tabs: vec![
+                Tab { id: 1, snap: Some(Snap::Left), ..Default::default() },
+                Tab { id: 2, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        app.toggle_detached(&ctx, 0);
+        assert!(app.tabs[0].detached && app.tabs[0].snap.is_none());
+        assert_eq!(app.active, 1);
+        app.toggle_detached(&ctx, 1);
+        assert!(app.home);
+        app.toggle_detached(&ctx, 0);
+        assert!(!app.tabs[0].detached && !app.home);
+        assert_eq!(app.tabs[app.active].id, 1);
     }
 
     #[test]
