@@ -336,7 +336,7 @@ impl Rectangle {
                 .iter()
                 .find(|entry| entry.profile.as_deref().unwrap_or(&entry.token) == pane.key.profile)
             {
-                self.resume_parked_with_focus(ctx, backend, entry.clone(), false);
+                self.resume_parked_with_focus(ctx, backend, entry.clone(), false, false);
             } else if let Some(entry) = entries.iter().find(|entry| entry.id == pane.key.profile) {
                 self.workspace_state.saved.push_back((
                     backend,
@@ -835,7 +835,7 @@ mod tests {
             .find(|entry| entry.token == token)
             .unwrap()
             .clone();
-        reopened.resume_parked(&ctx, Backend::Primary, entry);
+        reopened.resume_parked(&ctx, Backend::Primary, entry, false);
         wait_frame(&mut reopened);
         reopened.restore_workspace_tick(&ctx);
         assert_eq!(reopened.tabs[0].snap, Some(Snap::Left));

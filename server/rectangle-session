@@ -86,7 +86,7 @@ release_browser() {
     rm -f -- "$runtime/socket/egress.sock"
     rmdir "$runtime/socket" "$runtime" 2>/dev/null || :
     if [ -n "${reservation:-}" ]; then
-        rm -f -- "$reservation/parked" "$reservation/runtime"
+        rm -f -- "$reservation/parked" "$reservation/runtime" "$reservation/handoff" "$reservation/owner" "$reservation/managed"
         rmdir "$reservation" 2>/dev/null || :
     fi
 }
@@ -99,7 +99,21 @@ load_runtime() {
     valid_token "$profile_id" || return 1
 }
 attach_browser() {
-    docker exec -i "$name" socat -t 1 STDIO TCP4:127.0.0.1:5900,retry=20,interval=1
+    if [ -n "${reservation:-}" ] && [ -f "$assets/session_attachment.py" ]; then
+        python3 -I "$assets/session_attachment.py" main "$reservation" \
+            docker exec -i "$name" socat -t 1 STDIO TCP4:127.0.0.1:5900,retry=20,interval=1 9>&-
+    else
+        docker exec -i "$name" socat -t 1 STDIO TCP4:127.0.0.1:5900,retry=20,interval=1
+    fi
+}
+attach_linked() {
+    if [ -f "$assets/session_attachment.py" ]; then
+        exec python3 -I "$assets/session_attachment.py" linked "$sessions/$token" "$@"
+    fi
+    exec "$@"
+}
+schedule_park_expiry() {
+    nohup sh -c 'sleep 1800; exec "$1" expire-park "$2" "$3"' sh "$HOME/.local/bin/rectangle-session" "$1" "$2" </dev/null >/dev/null 2>&1 7>&- 6>&- 9>&- &
 }
 release_attached() {
     park_lock
@@ -186,19 +200,33 @@ except (OSError, ValueError, subprocess.SubprocessError) as error:
         fi
         timeout 300 docker build --quiet -f "$temp/Dockerfile" -t "rectangle-agent:$image_id" "$context"
         exit ;;
-    parked-list)
+    parked-list|'profile-session '*)
+        selected=
+        if [ "$requested" != parked-list ]; then
+            selected=${requested#* }
+            valid_token "$selected" || bad_resolution
+        fi
         park_lock
         printf 'RECTPARK1\n'
         now=$(date +%s)
-        for item in "$sessions"/*/parked; do
-            dir=${item%/parked}; id=${dir##*/}
-            valid_token "$id" && read_parked "$id" && valid_token "$keep" && check_live "$id" "$keep" || continue
+        for item in "$sessions"/*/runtime; do
+            dir=${item%/runtime}; id=${dir##*/}
+            [ -f "$item" ] && valid_token "$id" || continue
             always_on=
-            if [ "$expiry" = 0 ]; then
-                # An attached Always on tab keeps its parking record and holds the profile lock.
-                flock -n "$config/profile-$keep.lock" true || continue
-                always_on=always-on
+            if read_parked "$id"; then
+                valid_token "$keep" && check_live "$id" "$keep" || continue
+                if [ "$expiry" = 0 ]; then
+                    [ -n "$selected" ] || flock -n "$config/profile-$keep.lock" true || continue
+                    always_on=always-on
+                fi
+            else
+                [ -n "$selected" ] && [ -f "$saved/$selected" ] && check_live "$id" "$selected" || continue
+                keep=$selected
+                IFS=' ' read -r title page < "$saved/$keep"
+                expiry=0
+                layout=-
             fi
+            [ -z "$selected" ] || [ "$keep" = "$selected" ] || continue
             # A live container is still resumable if its expiry worker did not clean it up.
             if [ "$expiry" -le "$now" ]; then expiry=0; fi
             printf '%s %s %s %s' "$id" "$title" "$keep" "$expiry"
@@ -264,7 +292,7 @@ except (OSError, ValueError, subprocess.SubprocessError) as error:
         printf '%s %s %s %s\n' "$expiry" "$title" "$keep" "$layout" > "$reservation/parked.next"
         mv -f -- "$reservation/parked.next" "$reservation/parked"
         if [ "$expiry" != 0 ]; then
-            nohup sh -c 'sleep 1800; exec "$1" expire-park "$2" "$3"' sh "$HOME/.local/bin/rectangle-session" "$token" "$expiry" </dev/null >/dev/null 2>&1 7>&- &
+            schedule_park_expiry "$token" "$expiry"
         fi
         printf 'OK\n'
         exit ;;
@@ -272,15 +300,29 @@ except (OSError, ValueError, subprocess.SubprocessError) as error:
         operation=${requested%% *}
         fields=${requested#* }; token=${fields%% *}
         valid_token "$token" || bad_resolution
+        if [ "$operation" = resume ] && [ "$fields" != "$token" ]; then
+            [ "${fields#* }" = takeover ] || bad_resolution
+            operation=takeover
+        fi
+        if [ "$operation" = resume ] || [ "$operation" = takeover ]; then
+            [ -d "$sessions/$token" ] || { echo 'This session is no longer available.' >&2; exit 1; }
+            # Serialize claims while the parking lock is temporarily released.
+            exec 6>"$config/attach-$token.lock"
+            flock -w 12 6 || exit 1
+        fi
         park_lock
+        was_parked=true
         if ! read_parked "$token" 2>/dev/null; then
-            echo 'This parked session is no longer available.' >&2; exit 1
+            [ "$operation" = takeover ] || { echo 'This parked session is no longer available.' >&2; exit 1; }
+            was_parked=false
+            keep=
+            expiry=0
         fi
         load_runtime "$token" || exit 1
         if [ "$operation" = expire-park ]; then
             [ "$expiry" != 0 ] && [ "${fields#* }" = "$expiry" ] && [ "$(date +%s)" -ge "$expiry" ] || exit 0
         fi
-        if [ "$operation" != resume ]; then
+        if [ "$operation" = stop-park ] || [ "$operation" = expire-park ]; then
             # Do not race the previous SSH connection's teardown.
             exec 9>"$config/profile-$profile_id.lock"
             flock -n 9 || { echo 'The tab is still disconnecting. Try again in a moment.' >&2; exit 1; }
@@ -298,8 +340,34 @@ except (OSError, ValueError, subprocess.SubprocessError) as error:
         check_live "$token" "$profile_id" ||
             { echo 'This parked container has stopped.' >&2; exit 1; }
         exec 9>"$config/profile-$profile_id.lock"
-        flock -n 9 || { echo 'The tab is still disconnecting. Try again in a moment.' >&2; exit 1; }
+        if ! flock -n 9; then
+            [ "$operation" = takeover ] || { echo 'This tab is in use on another computer.' >&2; exit 1; }
+            [ -f "$reservation/owner" ] || {
+                echo 'Reconnect the tab on the original computer with the updated server before taking it over.' >&2
+                exit 1
+            }
+            if [ "$was_parked" = false ]; then
+                title=546162
+                if [ -f "$saved/$profile_id" ]; then
+                    IFS=' ' read -r title page < "$saved/$profile_id"
+                fi
+                expiry=$(($(date +%s) + 1800))
+                printf '%s %s %s -\n' "$expiry" "$title" "$profile_id" > "$reservation/parked"
+                schedule_park_expiry "$token" "$expiry"
+            fi
+            touch "$reservation/handoff"
+            park_unlock
+            if ! flock -w 10 9; then
+                rm -f -- "$reservation/handoff"
+                echo 'The previous connection is still closing. Try again.' >&2
+                exit 1
+            fi
+            park_lock
+            check_live "$token" "$profile_id" || exit 1
+        fi
+        rm -f -- "$reservation/handoff"
         if [ "$expiry" != 0 ]; then rm -f -- "$reservation/parked"; fi
+        exec 6>&-
         trap release_attached EXIT
         trap 'exit 129' HUP
         trap 'exit 130' INT
@@ -553,10 +621,10 @@ EOF
                 case $action in
                     sh|freebuff|codex|browser|files)
                         [ -z "$path" ] || exit 1
-                        exec docker exec -i "$name" sh -c "$(cat "$assets/agent-view")" agent-view "$action" ;;
+                        attach_linked docker exec -i "$name" sh -c "$(cat "$assets/agent-view")" agent-view "$action" ;;
                     edit|edit10[3-9]|edit11[0-9]|edit12[0-7])
                         [ -n "$path" ] && [ -n "$file" ] && [ -z "$size$extra" ] || exit 1
-                        exec docker exec -i "$name" sh -c "$(cat "$assets/agent-view")" agent-view "$action" "$(cat "$assets/agent-files.py")" "$path" "$file" ;;
+                        attach_linked docker exec -i "$name" sh -c "$(cat "$assets/agent-view")" agent-view "$action" "$(cat "$assets/agent-files.py")" "$path" "$file" ;;
                     *) exit 1 ;;
                 esac ;;
             agent-files)
@@ -888,7 +956,7 @@ fi
 release() {
     cleanup
     if [ -n "${reservation:-}" ] && [ ! -f "$reservation/parked" ]; then
-        rm -f -- "$reservation/runtime"
+        rm -f -- "$reservation/runtime" "$reservation/owner" "$reservation/owner.next" "$reservation/managed"
         rmdir "$reservation" 2>/dev/null || :
     fi
 }

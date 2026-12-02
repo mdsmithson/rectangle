@@ -242,13 +242,32 @@ impl Session {
         token: &str,
         repaint: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::resume_with_command(host, identity, token, "", repaint)
+    }
+
+    pub fn takeover(
+        host: &str,
+        identity: Option<&std::path::Path>,
+        token: &str,
+        repaint: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::resume_with_command(host, identity, token, " takeover", repaint)
+    }
+
+    fn resume_with_command(
+        host: &str,
+        identity: Option<&std::path::Path>,
+        token: &str,
+        suffix: &str,
+        repaint: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
         if !crate::saved::valid_id(token) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Self::connect(
             host,
             identity,
-            &format!("exec ~/.local/bin/rectangle-session resume {token}"),
+            &format!("exec ~/.local/bin/rectangle-session resume {token}{suffix}"),
             token.to_owned(),
             repaint,
         )
@@ -386,11 +405,18 @@ impl Session {
                     .collect();
                 let mut state = display.lock().unwrap();
                 state.frame = None;
-                state.error = Some(if detail.trim().is_empty() {
-                    error.to_string()
-                } else {
-                    format!("{error}\n{}", detail.trim())
-                });
+                state.error = Some(
+                    if detail
+                        .lines()
+                        .any(|line| line == "Another computer opened this tab.")
+                    {
+                        "Another computer opened this tab.".into()
+                    } else if detail.trim().is_empty() {
+                        error.to_string()
+                    } else {
+                        format!("{error}\n{}", detail.trim())
+                    },
+                );
                 drop(state);
                 repaint();
             }

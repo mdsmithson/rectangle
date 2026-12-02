@@ -49,7 +49,8 @@ def main():
         (home / "images.sh").write_text(
             f"rectangle_application_image={IMAGE}\nrectangle_agent_image={IMAGE}\n"
         )
-        (home / "session-seccomp.json").symlink_to(SERVER / "session-seccomp.json")
+        for filename in ("session-seccomp.json", "session_attachment.py"):
+            (home / filename).symlink_to(SERVER / filename)
         env = dict(os.environ, HOME=tmp, RECTANGLE_RELEASE_DIR=tmp)
 
         def launch(*args, **kwargs):
@@ -65,8 +66,7 @@ def main():
 
         def check_desktop(token, *options, check):
             container = f"rectangle-tab-{token}"
-            with launch("1280x800", token, *options, stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE) as connection:
+            with launch(*options, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as connection:
                 try:
                     handshake(connection)
                     deadline = time.monotonic() + 30
@@ -83,7 +83,7 @@ def main():
                                 raise
                         assert time.monotonic() < deadline, "Desktop did not start"
                         time.sleep(0.5)
-                    check(container)
+                    check(container, connection)
                 finally:
                     connection.stdin.close()
                     try:
@@ -97,7 +97,7 @@ def main():
                 port.bind(("127.0.0.1", 0))
                 assigned = port.getsockname()[1]
 
-            def install(container):
+            def install(container, first):
                 docker("exec", container, "sh", "-ec",
                        "for tool in python3 node ruby elixir erl cargo rustc cc c++ winetricks; "
                        'do command -v "$tool"; done; pactl info')
@@ -108,13 +108,28 @@ def main():
                                     "echo Application", timeout=180)
                     assert "Application" in output
                 assert request("save", TOKEN, TOKEN, TITLE) == "OK\n"
+                assert TOKEN in request("profile-session", TOKEN)
+                assert request("parked-list") == "RECTPARK1\n"
+                original = docker("inspect", "-f", "{{.Id}}", container)
 
-            def reopened(container):
+                def second_view(current, second):
+                    assert first.wait(timeout=8) == 1
+
+                    def third_view(latest, _):
+                        assert second.wait(timeout=8) == 1
+                        assert docker("inspect", "-f", "{{.Id}}", latest) == original
+                        docker("exec", latest, "test", "-f", "/agent/home/.wine/system.reg")
+
+                    check_desktop(TOKEN, "resume", TOKEN, "takeover", check=third_view)
+
+                check_desktop(TOKEN, "resume", TOKEN, "takeover", check=second_view)
+
+            def reopened(container, _):
                 docker("exec", container, "test", "-f", "/agent/home/.wine/system.reg")
                 assert f"agent:application:{assigned}" in request("list-v2")
 
-            check_desktop(TOKEN, f"agent:application:{assigned}", check=install)
-            check_desktop(REOPENED, TOKEN, check=reopened)
+            check_desktop(TOKEN, "1280x800", TOKEN, f"agent:application:{assigned}", check=install)
+            check_desktop(REOPENED, "1280x800", REOPENED, TOKEN, check=reopened)
         finally:
             for token in (TOKEN, REOPENED):
                 subprocess.run(("docker", "rm", "-f", f"rectangle-tab-{token}"),
