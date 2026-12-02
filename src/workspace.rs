@@ -835,7 +835,7 @@ mod tests {
             .find(|entry| entry.token == token)
             .unwrap()
             .clone();
-        reopened.resume_parked(&ctx, Backend::Primary, entry);
+        reopened.resume_parked(&ctx, Backend::Primary, entry, false);
         wait_frame(&mut reopened);
         reopened.restore_workspace_tick(&ctx);
         assert_eq!(reopened.tabs[0].snap, Some(Snap::Left));
