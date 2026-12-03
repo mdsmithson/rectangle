@@ -16,6 +16,7 @@ mod mac_quit;
 mod mark;
 mod memory;
 mod navigation;
+mod ports;
 mod preferences;
 mod preview;
 mod proton;
@@ -32,6 +33,7 @@ mod workspace;
 use tiling::Snap;
 
 use eframe::egui::{self, Color32, Event, Key, PointerButton, Pos2, Rect, RichText, Sense, Vec2};
+use ports::Ports;
 use session::Session;
 use std::time::{Duration, Instant};
 
@@ -185,11 +187,11 @@ impl AgentView {
 
 impl Tab {
     fn has_audio(&self) -> bool {
-        self.agent_port.is_none() || self.agent_view == AgentView::Desktop
+        self.agent_ports.is_none() || self.agent_view == AgentView::Desktop
     }
 
     fn terminal_view(&self) -> Option<String> {
-        self.agent_port?;
+        self.agent_ports.as_ref()?;
         match (self.agent_view, self.agent_owner, self.file_editor) {
             (
                 AgentView::Files | AgentView::Browser | AgentView::Codex | AgentView::Desktop,
@@ -286,7 +288,7 @@ enum Job {
     AgentMemory(u64),
     SetAgentMemory(AgentMemoryDraft),
     OpenPreview(u64),
-    BuildAgent(Backend, String, String, u16, Option<Snap>),
+    BuildAgent(Backend, String, String, Ports, Option<Snap>),
     CloneTab(Backend),
     List(Backend),
     ParkedList(Backend),
@@ -299,6 +301,7 @@ enum Job {
     AlwaysOn(u64, bool),
     Forget(Backend),
     StartupPage(Backend, saved::Entry),
+    StartupPorts(Backend, saved::Entry, String),
 }
 enum Dialog {
     AgentInfo(AgentInfo, String, String),
@@ -309,6 +312,7 @@ enum Dialog {
     Forget(Backend, saved::Entry),
     StopParked(Backend, saved::Parked),
     StartupPage(Backend, saved::Entry, String, Option<String>),
+    StartupPorts(Backend, saved::Entry, String, Option<String>),
     NewTab(NewTab),
 }
 
@@ -396,8 +400,8 @@ struct NewTab {
     image: usize,
     codex: bool,
     name: String,
-    port: String,
-    port_host: Option<Backend>,
+    publish_ports: bool,
+    ports: String,
     port_lookup: Option<std::sync::mpsc::Receiver<std::io::Result<String>>>,
     port_error: Option<String>,
     dockerfile: Option<String>,
@@ -413,7 +417,7 @@ struct Tab {
     page_rect: Option<Rect>,
     detached: Option<DetachedWindow>,
     preview: Option<preview::Preview>,
-    agent_port: Option<u16>,
+    agent_ports: Option<Ports>,
     codex: bool,
     agent_view: AgentView,
     agent_owner: Option<u64>,
@@ -644,7 +648,7 @@ impl Tab {
                 self.last_input = Some(Instant::now());
                 ctx.request_repaint();
             }
-            if self.agent_port.is_none() && self.navigation.is_none() {
+            if self.agent_ports.is_none() && self.navigation.is_none() {
                 let repaint = ctx.clone();
                 self.navigation = navigation::Navigation::start(
                     self.connection.host.trim(),
@@ -1054,7 +1058,7 @@ impl Rectangle {
                         {
                             tab.tab_resolution = resolution;
                         }
-                        if tab.agent_port.is_none()
+                        if tab.agent_ports.is_none()
                             && !tab.preferences.changed_locally(preferences::Field::Smooth)
                         {
                             tab.video_mode = snapshot.smooth;
@@ -1274,7 +1278,7 @@ impl Rectangle {
                     title: entry.title,
                     volume,
                     profile: entry.profile,
-                    agent_port: entry.agent_port,
+                    agent_ports: entry.agent_ports,
                     codex: entry.codex,
                     tab_resolution: if entry.codex {
                         TabResolution::Qhd
@@ -1457,9 +1461,9 @@ impl Rectangle {
                 rfb::Resolution::fit(points.x * pixels_per_point, points.y * pixels_per_point)
             })
             .unwrap_or(rfb::Resolution::FALLBACK);
-        let agent_port = match &address {
-            Some(session::StartPage::Agent(_, port, _)) => Some(*port),
-            _ => entry.as_ref().and_then(|entry| entry.agent_port),
+        let agent_ports = match &address {
+            Some(session::StartPage::Agent(_, ports, _)) => Some((*ports).clone()),
+            _ => entry.as_ref().and_then(|entry| entry.agent_ports.clone()),
         };
         let file_manager = matches!(&address, Some(session::StartPage::Agent(_, _, true)))
             || entry.as_ref().is_some_and(|entry| entry.file_manager);
@@ -1474,7 +1478,7 @@ impl Rectangle {
         } else if codex {
             size = rfb::Resolution(2560, 1440);
         }
-        let start = if agent_port.is_some() && entry.is_some() {
+        let start = if agent_ports.is_some() && entry.is_some() {
             session::StartPage::Url("")
         } else {
             address.unwrap_or(session::StartPage::Url(&self.startup_page))
@@ -1485,7 +1489,7 @@ impl Rectangle {
             size,
             entry.as_ref().map(|entry| entry.id.as_str()),
             start,
-            if agent_port.is_some() {
+            if agent_ports.is_some() {
                 settings::WebsiteTheme::Default
             } else {
                 self.website_theme
@@ -1509,7 +1513,7 @@ impl Rectangle {
                     title,
                     volume,
                     backend,
-                    agent_port,
+                    agent_ports,
                     codex,
                     tab_resolution: if codex {
                         TabResolution::Qhd
@@ -1599,7 +1603,7 @@ impl Rectangle {
             self.error = Some("Close a tab before opening Vim.".into());
             return;
         }
-        let (Some(session), Some(port)) = (&owner.session, owner.agent_port) else {
+        let (Some(session), Some(ports)) = (&owner.session, &owner.agent_ports) else {
             return;
         };
         let available = |display: &u16| {
@@ -1634,7 +1638,7 @@ impl Rectangle {
                     backend: owner.backend,
                     connection: owner.connection.clone(),
                     title: format!("SH Terminal · {}", editor.name),
-                    agent_port: Some(port),
+                    agent_ports: Some(ports.clone()),
                     codex: owner.codex,
                     agent_view: AgentView::Shell,
                     agent_owner: Some(owner.id),
@@ -1668,7 +1672,7 @@ impl Rectangle {
             self.error = Some("Close a tab before opening another view.".into());
             return;
         }
-        let (Some(session), Some(port)) = (&owner.session, owner.agent_port) else {
+        let (Some(session), Some(ports)) = (&owner.session, &owner.agent_ports) else {
             return;
         };
         let connection = owner.connection.clone();
@@ -1687,7 +1691,7 @@ impl Rectangle {
                     backend: owner.backend,
                     connection,
                     title: kind.label().into(),
-                    agent_port: Some(port),
+                    agent_ports: Some(ports.clone()),
                     codex: owner.codex,
                     tab_resolution: owner.tab_resolution,
                     agent_view: kind,
@@ -1834,7 +1838,7 @@ impl Rectangle {
                 if !self.quitting
                     && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
                     && let Some(session) = &tab.session
-                    && let Some(port) = tab.agent_port
+                    && let Some(port) = tab.agent_ports.as_ref().and_then(Ports::first)
                 {
                     if let Some(url) = preview::published_url(&report, port) {
                         preview::open_brave(&url)?;
@@ -1887,10 +1891,10 @@ impl Rectangle {
                 }
                 Ok(())
             }
-            Job::BuildAgent(backend, image, name, port, slot) => result.map(|_| {
+            Job::BuildAgent(backend, image, name, ports, slot) => result.map(|_| {
                 if !self.quitting {
                     let count = self.tabs.len();
-                    self.launch_agent(ctx, backend, &image, &name, port, false);
+                    self.launch_agent(ctx, backend, &image, &name, &ports, false);
                     self.place_new_tab(count, slot);
                 }
             }),
@@ -1936,7 +1940,7 @@ impl Rectangle {
                         let count = self.tabs.len();
                         self.resume_parked(ctx, backend, parked, takeover);
                         self.place_new_tab(count, slot);
-                    } else if entry.agent_port.is_some() {
+                    } else if entry.agent_ports.is_some() {
                         let command = format!("agent-prepare-media {}", entry.id);
                         self.request(
                             ctx,
@@ -2076,6 +2080,24 @@ impl Rectangle {
                 self.request(ctx, Job::List(backend), backend, "list-v2");
                 Ok(())
             }),
+            Job::StartupPorts(backend, entry, input) => {
+                if result.as_ref().is_ok_and(|reply| reply.trim() == "OK") {
+                    let entries = match backend {
+                        Backend::Primary => &mut self.entries,
+                        Backend::Secondary => &mut self.secondary_entries,
+                    };
+                    if let Some(item) = entries.iter_mut().find(|item| item.id == entry.id) {
+                        item.agent_ports = entry.agent_ports;
+                    }
+                } else if !self.quitting {
+                    let error = result.err().map_or_else(
+                        || "The server did not confirm the startup ports.".to_owned(),
+                        |error| error.to_string(),
+                    );
+                    self.dialog = Some(Dialog::StartupPorts(backend, entry, input, Some(error)));
+                }
+                Ok(())
+            }
             Job::StartupPage(backend, entry) => result.and_then(|data| {
                 if data.trim() != "OK" {
                     return Err(std::io::Error::other(
@@ -2197,7 +2219,7 @@ impl Rectangle {
         backend: Backend,
         id: &str,
         name: &str,
-        port: u16,
+        ports: &Ports,
         file_manager: bool,
     ) {
         let count = self.tabs.len();
@@ -2205,7 +2227,7 @@ impl Rectangle {
             ctx,
             backend,
             None,
-            Some(session::StartPage::Agent(id, port, file_manager)),
+            Some(session::StartPage::Agent(id, ports, file_manager)),
         );
         if self.tabs.len() > count {
             self.tabs.last_mut().unwrap().title = name.into();
@@ -2218,8 +2240,12 @@ impl Rectangle {
         if draft.image == 0 {
             self.open_tab(ctx, draft.backend, None, None);
         } else if let Some(name) = saved::title(&draft.name)
-            && let Ok(port) = draft.port.trim().parse::<u16>()
-            && port >= 1024
+            && let Ok(ports) = Ports::parse(if draft.publish_ports {
+                &draft.ports
+            } else {
+                ""
+            })
+            && (!draft.publish_ports || ports.first().is_some())
         {
             if draft.image <= 3 {
                 let flavor = match draft.image {
@@ -2227,11 +2253,17 @@ impl Rectangle {
                     _ if draft.codex => "codex",
                     _ => "demo",
                 };
-                self.launch_agent(ctx, draft.backend, flavor, name, port, draft.image == 2);
+                self.launch_agent(ctx, draft.backend, flavor, name, &ports, draft.image == 2);
             } else if let Some(image) = self.agent_images.get(draft.image - 4).cloned() {
                 self.request_with_input(
                     ctx,
-                    Job::BuildAgent(draft.backend, image.id.clone(), name.to_owned(), port, slot),
+                    Job::BuildAgent(
+                        draft.backend,
+                        image.id.clone(),
+                        name.to_owned(),
+                        ports,
+                        slot,
+                    ),
                     draft.backend,
                     &format!("agent-build {}", image.id),
                     Some(image.dockerfile.into_bytes()),
@@ -2239,72 +2271,59 @@ impl Rectangle {
             }
         } else {
             self.dialog = Some(Dialog::NewTab(NewTab {
-                error: Some("Enter a tab name and a TCP port from 1024 to 65535.".into()),
+                error: Some(
+                    "Enter a tab name and valid TCP ports if publishing is enabled.".into(),
+                ),
                 ..draft
             }));
         }
         self.place_new_tab(count, slot);
     }
 
-    fn suggest_agent_port(&self, ctx: &egui::Context, draft: &mut NewTab) {
-        if draft.port_host != Some(draft.backend) {
-            draft.port_host = Some(draft.backend);
-            draft.port_error = None;
-            draft.port_lookup = None;
-            let connection = self.connection(draft.backend);
-            if connection.host.trim().is_empty() {
-                draft.port_error =
-                    Some("Configure SSH for this server to find a free port.".into());
-                return;
-            }
-            let repaint = ctx.clone();
-            match saved::run(
-                connection.host.trim(),
-                connection.key.as_deref(),
-                "agent-next-port",
-                move || repaint.request_repaint(),
-            ) {
-                Ok(job) => draft.port_lookup = Some(job),
-                Err(error) => draft.port_error = Some(error.to_string()),
-            }
+    fn suggest_port(&self, ctx: &egui::Context, draft: &mut NewTab, ports: &Ports) {
+        let connection = self.connection(draft.backend);
+        let request = format!("agent-next-port {}", ports.wire());
+        let repaint = ctx.clone();
+        draft.port_error = None;
+        match saved::run(
+            connection.host.trim(),
+            connection.key.as_deref(),
+            &request,
+            move || repaint.request_repaint(),
+        ) {
+            Ok(job) => draft.port_lookup = Some(job),
+            Err(error) => draft.port_error = Some(error.to_string()),
         }
-        if let Some(job) = &draft.port_lookup {
-            match job.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                response => {
-                    draft.port_lookup = None;
-                    match response {
-                        Ok(Ok(response)) => {
-                            if let Some(port) = response
-                                .trim()
-                                .strip_prefix("RECTAGENTPORT1 ")
-                                .and_then(|port| port.parse::<u16>().ok())
-                                .filter(|p| *p >= 4000)
-                            {
-                                if draft.port.trim().is_empty() {
-                                    draft.port = port.to_string();
-                                }
-                            } else {
-                                draft.port_error =
-                                    Some("The server did not return a free port.".into());
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            draft.port_error = Some(
-                                if error
-                                    .to_string()
-                                    .contains("Invalid Rectangle display resolution.")
-                                {
-                                    "Update this server to enable port suggestions, or enter a port manually.".into()
-                                } else {
-                                    error.to_string()
-                                },
-                            )
-                        }
-                        Err(_) => draft.port_error = Some("The port lookup disconnected.".into()),
-                    }
-                }
+    }
+
+    fn poll_port_suggestion(draft: &mut NewTab) {
+        let Some(job) = &draft.port_lookup else {
+            return;
+        };
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("The port lookup disconnected."))
             }
+        };
+        draft.port_lookup = None;
+        let next = result.and_then(|response| {
+            response
+                .trim()
+                .strip_prefix("RECTAGENTPORT1 ")
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port >= 4000)
+                .ok_or_else(|| std::io::Error::other("The server did not return a free port."))
+        });
+        match next {
+            Ok(port) => {
+                if !draft.ports.trim().is_empty() {
+                    draft.ports.push_str(", ");
+                }
+                draft.ports.push_str(&port.to_string());
+            }
+            Err(error) => draft.port_error = Some(error.to_string()),
         }
     }
 
@@ -2322,8 +2341,8 @@ impl Rectangle {
                             format!("{} (not configured)", backend.name(""))
                         } else { backend.name(&self.host).to_owned() };
                         if ui.selectable_value(&mut draft.backend, backend, label).changed() {
-                            draft.port.clear();
-                            draft.port_host = None;
+                            draft.port_lookup = None;
+                            draft.port_error = None;
                         }
                     }
                 });
@@ -2352,7 +2371,7 @@ impl Rectangle {
                     }
                 });
                 if draft.image != 0 {
-                    self.suggest_agent_port(ctx, draft);
+                    Self::poll_port_suggestion(draft);
                     if draft.image <= 2 {
                         ui.horizontal(|ui| {
                             ui.label("Agent app");
@@ -2373,17 +2392,31 @@ impl Rectangle {
                         ui.label("Tab name");
                         ui.add(egui::TextEdit::singleline(&mut draft.name).hint_text("Required"));
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("TCP port on host");
-                        ui.add(egui::TextEdit::singleline(&mut draft.port).desired_width(90.0).hint_text("Automatic"));
-                        if draft.port_lookup.is_some() { ui.spinner(); }
-                        if ui.add_enabled(draft.port_lookup.is_none(), egui::Button::new("Find free port")).clicked() {
-                            draft.port.clear();
-                            draft.port_host = None;
-                            ctx.request_repaint();
+                    if ui.checkbox(&mut draft.publish_ports, "Publish TCP ports").changed() {
+                        draft.port_lookup = None;
+                        draft.port_error = None;
+                    }
+                    if draft.publish_ports {
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(
+                                draft.port_lookup.is_none(),
+                                egui::TextEdit::singleline(&mut draft.ports).desired_width(220.0).hint_text("4002, 8080"),
+                            );
+                            let ports = Ports::parse(&draft.ports);
+                            if draft.port_lookup.is_some() { ui.spinner(); }
+                            if ui.add_enabled(draft.port_lookup.is_none() && ports.is_ok(), egui::Button::new("Add free port")).clicked()
+                                && let Ok(ports) = ports
+                            {
+                                self.suggest_port(ctx, draft, &ports);
+                            }
+                        });
+                        if let Err(error) = Ports::parse(&draft.ports) {
+                            ui.colored_label(Color32::LIGHT_RED, error);
                         }
-                    });
-                    if let Some(error) = &draft.port_error { ui.label(RichText::new(error).color(Color32::LIGHT_RED)); }
+                        if let Some(error) = &draft.port_error {
+                            ui.colored_label(Color32::LIGHT_RED, error);
+                        }
+                    }
                     ui.label(RichText::new("Check Open ports for the host binding. This tab uses the server network outside the Browser VPN.").small().color(MUTED));
                 }
                 if let Some(file) = &mut draft.dockerfile {
@@ -2407,7 +2440,7 @@ impl Rectangle {
                     let name = if draft.image > 3 { "Build and open" } else { "Open tab" };
                     let source = match draft.image { 0 => images::BROWSER, 1 | 2 if draft.codex => images::CODEX, 1 | 2 => images::AGENT, 3 => images::APPLICATION, index => &self.agent_images[index - 4].dockerfile };
                     let edits_saved = draft.dockerfile.as_ref().is_none_or(|draft| draft == source);
-                    let valid_agent = draft.image == 0 || (saved::title(&draft.name).is_some() && draft.port.trim().parse::<u16>().is_ok_and(|port| port >= 1024));
+                    let valid_agent = draft.image == 0 || (saved::title(&draft.name).is_some() && (!draft.publish_ports || Ports::parse(&draft.ports).is_ok_and(|ports| ports.first().is_some())));
                     if ui.add_enabled(self.job.is_none() && edits_saved && valid_agent && self.tabs.len() < MAX_TABS, egui::Button::new(name))
                         .on_disabled_hover_text("Save Dockerfile changes as a new image before opening.").clicked() { choice = 1; }
                     if ui.button("Cancel").clicked() { choice = 3; }
@@ -2623,6 +2656,7 @@ impl Rectangle {
             Dialog::Forget(..) => "Delete saved session",
             Dialog::StopParked(..) => "Stop parked session",
             Dialog::StartupPage(..) => "Saved session startup page",
+            Dialog::StartupPorts(..) => "Saved session startup ports",
             Dialog::NewTab(_) => unreachable!(),
         };
         egui::Window::new(heading)
@@ -2690,14 +2724,14 @@ impl Rectangle {
                         ui.label("The source pauses during copying. The clone is saved to Home and opens when ready.");
                     }
                     Dialog::Forget(_, entry) => {
-                        let data = if entry.agent_port.is_some() { "Agent workspace" } else { "browser data" };
+                        let data = if entry.agent_ports.is_some() { "Agent workspace" } else { "browser data" };
                         ui.label(format!("Delete “{}” and its {data}?", entry.title));
                     }
                     Dialog::StopParked(_, entry) => {
                         ui.label(format!(
                             "Stop “{}”? {}",
                             entry.title,
-                            if entry.agent_port.is_some() {
+                            if entry.agent_ports.is_some() {
                                 "The running terminal will close. An unsaved workspace will be deleted."
                             } else {
                                 "Its open page will no longer be resumable."
@@ -2706,6 +2740,37 @@ impl Rectangle {
                         ui.horizontal(|ui| {
                             if ui.button("Stop session").clicked() {
                                 choice = 2;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                choice = 3;
+                            }
+                        });
+                        return;
+                    }
+                    Dialog::StartupPorts(_, entry, ports, error) => {
+                        ui.label(RichText::new(&entry.title).strong());
+                        ui.label("TCP ports to publish");
+                        if ui.add(egui::TextEdit::singleline(ports)
+                            .desired_width(360.0)
+                            .hint_text("4002, 8080")).changed()
+                        {
+                            *error = None;
+                        }
+                        ui.label("Separate ports with commas. Leave blank to publish none.");
+                        ui.label("Changes apply the next time the container starts.");
+                        let validation = Ports::parse(ports);
+                        if let Err(error) = validation {
+                            ui.colored_label(Color32::LIGHT_RED, error);
+                        }
+                        if let Some(error) = error {
+                            ui.colored_label(Color32::LIGHT_RED, error);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(self.job.is_none() && validation.is_ok(), egui::Button::new("Save"))
+                                .clicked()
+                            {
+                                choice = 1;
                             }
                             if ui.button("Cancel").clicked() {
                                 choice = 3;
@@ -2740,7 +2805,7 @@ impl Rectangle {
                     }
                 }
                 if let Dialog::Close(id, _) = &dialog {
-                    let agent = self.tabs.iter().any(|tab| tab.id == *id && tab.agent_port.is_some());
+                    let agent = self.tabs.iter().any(|tab| tab.id == *id && tab.agent_ports.is_some());
                     ui.label(if agent {
                         "Save to Home to keep the Agent workspace and app data. Park to keep the app and port running."
                     } else {
@@ -2793,7 +2858,7 @@ impl Rectangle {
             (action @ (1 | 5), Dialog::AgentMemory(draft)) => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.id == draft.tab)
                     && let Some(session) = &tab.session
-                    && tab.agent_port.is_some()
+                    && tab.agent_ports.is_some()
                 {
                     let (job, cmd) = if action == 1 {
                         let cmd = format!("agent-memory {} {}", session.token, draft.mib);
@@ -2879,6 +2944,18 @@ impl Rectangle {
                 backend,
                 &format!("stop-park {}", entry.token),
             ),
+            (1, Dialog::StartupPorts(backend, mut entry, input, _)) => {
+                if let Ok(ports) = Ports::parse(&input) {
+                    let command = format!("startup-ports {} {}", entry.id, ports.wire());
+                    entry.agent_ports = Some(ports);
+                    self.request(
+                        ctx,
+                        Job::StartupPorts(backend, entry, input),
+                        backend,
+                        &command,
+                    );
+                }
+            }
             (1, Dialog::StartupPage(backend, mut entry, input, _)) => {
                 match settings::startup_page(&input) {
                     Ok(page) => {
@@ -3893,7 +3970,7 @@ impl Rectangle {
                             let mut group = entries
                                 .iter()
                                 .filter(|entry| {
-                                    entry.agent_port.is_some() == agent
+                                    entry.agent_ports.is_some() == agent
                                         && entry.application == application
                                 })
                                 .peekable();
@@ -3926,22 +4003,20 @@ impl Rectangle {
                                                             .on_hover_text("More session actions");
                                                         },
                                                     );
-                                                    if !agent
-                                                        && ui
-                                                            .add_enabled(
-                                                                !block_input && self.job.is_none(),
-                                                                egui::Button::new(
-                                                                    if slot.is_some()
-                                                                        && ui.available_width()
-                                                                            < 380.0
-                                                                    {
-                                                                        "Startup page"
-                                                                    } else {
-                                                                        "Edit startup page"
-                                                                    },
-                                                                ),
-                                                            )
-                                                            .clicked()
+                                                    if ui
+                                                        .add_enabled(
+                                                            !block_input && self.job.is_none(),
+                                                            egui::Button::new(if agent {
+                                                                "Edit startup ports"
+                                                            } else if slot.is_some()
+                                                                && ui.available_width() < 380.0
+                                                            {
+                                                                "Startup page"
+                                                            } else {
+                                                                "Edit startup page"
+                                                            }),
+                                                        )
+                                                        .clicked()
                                                     {
                                                         edit_startup = Some(entry.clone());
                                                     }
@@ -3970,10 +4045,13 @@ impl Rectangle {
                                                                 .truncate(),
                                                             )
                                                             .on_hover_text(&entry.title);
-                                                            if let Some(port) = entry.agent_port {
+                                                            if let Some(ports) = &entry.agent_ports
+                                                                && ports.first().is_some()
+                                                            {
                                                                 ui.label(
                                                                     RichText::new(format!(
-                                                                        "Port {port}"
+                                                                        "TCP {}",
+                                                                        ports.input()
                                                                     ))
                                                                     .small()
                                                                     .color(MUTED),
@@ -4001,8 +4079,13 @@ impl Rectangle {
                             self.dialog = Some(Dialog::Forget(backend, entry));
                         }
                         if let Some(entry) = edit_startup {
-                            let page = entry.startup_page.clone();
-                            self.dialog = Some(Dialog::StartupPage(backend, entry, page, None));
+                            self.dialog = Some(if let Some(ports) = &entry.agent_ports {
+                                let input = ports.input();
+                                Dialog::StartupPorts(backend, entry, input, None)
+                            } else {
+                                let page = entry.startup_page.clone();
+                                Dialog::StartupPage(backend, entry, page, None)
+                            });
                         }
                     }
                 });
@@ -4030,7 +4113,7 @@ impl Rectangle {
         let text = ui
             .painter()
             .layout_no_wrap(label.clone(), font.clone(), INK);
-        let browser = tab.agent_port.is_none();
+        let browser = tab.agent_ports.is_none();
         let width = (text.size().x + if browser { 166.0 } else { 94.0 }).min(336.0);
         let width = if ui.layout().is_horizontal() {
             width
@@ -4066,7 +4149,7 @@ impl Rectangle {
                     Sense::hover()
                 },
             )
-            .on_hover_text(if tab.agent_port.is_some() {
+            .on_hover_text(if tab.agent_ports.is_some() {
                 "Minimize and park this Agent and its linked views"
             } else {
                 "Minimize and park this tab"
@@ -4259,7 +4342,7 @@ impl Rectangle {
         }
         if !block_input {
             response.context_menu(|ui| {
-                if tab.agent_port.is_some() {
+                if tab.agent_ports.is_some() {
                     for kind in AgentView::ALL
                         .into_iter()
                         .map(|kind| {
@@ -4285,7 +4368,9 @@ impl Rectangle {
                     ui.separator();
                     if ui
                         .add_enabled(
-                            tab.session.is_some() && ready,
+                            tab.session.is_some()
+                                && ready
+                                && tab.agent_ports.as_ref().and_then(Ports::first).is_some(),
                             egui::Button::new("Open preview in Brave"),
                         )
                         .clicked()
@@ -4354,7 +4439,7 @@ impl Rectangle {
                 ui.menu_button("Resolution", |ui| {
                     for (resolution, label) in TabResolution::OPTIONS
                         .into_iter()
-                        .filter(|(mode, _)| tab.agent_port.is_some() || mode.follows_tile())
+                        .filter(|(mode, _)| tab.agent_ports.is_some() || mode.follows_tile())
                     {
                         let selected = tab.tab_resolution == resolution;
                         let response = ui.selectable_label(selected, label);
@@ -4370,7 +4455,7 @@ impl Rectangle {
                         }
                     }
                 });
-                if tab.agent_port.is_none()
+                if tab.agent_ports.is_none()
                     && ui
                         .selectable_label(tab.video_mode, "Smooth video (up to 1080p)")
                         .on_hover_text(
@@ -4802,7 +4887,7 @@ impl Rectangle {
                 Err(_) => tab.clipboard_error = Some("Could not open the clipboard connection."),
             }
         }
-        if let Some(port) = tab.agent_port
+        if let Some(ports) = &tab.agent_ports
             && !tab
                 .detached
                 .as_ref()
@@ -4810,13 +4895,18 @@ impl Rectangle {
         {
             ui.label(
                 RichText::new(format!(
-                    "{} · {} · TCP {port}",
+                    "{} · {}{}",
                     if tab.agent_view == AgentView::Desktop {
                         "Application"
                     } else {
                         "Agent"
                     },
-                    tab.backend.name(&tab.connection.host)
+                    tab.backend.name(&tab.connection.host),
+                    if ports.first().is_some() {
+                        format!(" · TCP {}", ports.input())
+                    } else {
+                        String::new()
+                    }
                 ))
                 .small()
                 .color(MUTED),
@@ -5259,7 +5349,7 @@ mod tests {
                     ..Default::default()
                 },
                 Tab {
-                    agent_port: Some(8080),
+                    agent_ports: Ports::from_wire("8080"),
                     always_on: true,
                     last_input: Some(now - IDLE_LIMIT),
                     ..Default::default()
@@ -5296,7 +5386,7 @@ mod tests {
                         id: format!("{i:032x}"),
                         title: title.into(),
                         startup_page: String::new(),
-                        agent_port: None,
+                        agent_ports: None,
                         file_manager: false,
                     })
                     .collect(),

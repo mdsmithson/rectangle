@@ -49,7 +49,7 @@ def main():
         (home / "images.sh").write_text(
             f"rectangle_application_image={IMAGE}\nrectangle_agent_image={IMAGE}\n"
         )
-        for filename in ("session-seccomp.json", "session_attachment.py"):
+        for filename in ("session-seccomp.json", "session_attachment.py", "agent_ports.py"):
             (home / filename).symlink_to(SERVER / filename)
         env = dict(os.environ, HOME=tmp, RECTANGLE_RELEASE_DIR=tmp)
 
@@ -93,11 +93,15 @@ def main():
                         connection.wait(timeout=20)
 
         try:
-            with socket.socket() as port:
-                port.bind(("127.0.0.1", 0))
-                assigned = port.getsockname()[1]
+            with socket.socket() as first, socket.socket() as second:
+                first.bind(("127.0.0.1", 0))
+                second.bind(("127.0.0.1", 0))
+                ports = (first.getsockname()[1], second.getsockname()[1])
+            assigned = ",".join(map(str, ports))
 
             def install(container, first):
+                assert not docker("port", container).strip()
+                docker("exec", container, "sh", "-ec", '[ -z "${PORT:-}" ]')
                 docker("exec", container, "sh", "-ec",
                        "for tool in python3 node ruby elixir erl cargo rustc cc c++ winetricks; "
                        'do command -v "$tool"; done; pactl info')
@@ -108,7 +112,10 @@ def main():
                                     "echo Application", timeout=180)
                     assert "Application" in output
                 assert request("save", TOKEN, TOKEN, TITLE) == "OK\n"
-                assert TOKEN in request("profile-session", TOKEN)
+                assert "agent:application:-" in request("list-v2")
+                assert request("startup-ports", TOKEN, assigned) == "OK\n"
+                assert not docker("port", container).strip()
+                assert " none application" in request("profile-session", TOKEN)
                 assert request("parked-list") == "RECTPARK1\n"
                 original = docker("inspect", "-f", "{{.Id}}", container)
 
@@ -119,6 +126,8 @@ def main():
                         assert second.wait(timeout=8) == 1
                         assert docker("inspect", "-f", "{{.Id}}", latest) == original
                         docker("exec", latest, "test", "-f", "/agent/home/.wine/system.reg")
+                        assert request("save", TOKEN, TOKEN, TITLE) == "OK\n"
+                        assert f"agent:application:{assigned}" in request("list-v2")
 
                     check_desktop(TOKEN, "resume", TOKEN, "takeover", check=third_view)
 
@@ -127,8 +136,12 @@ def main():
             def reopened(container, _):
                 docker("exec", container, "test", "-f", "/agent/home/.wine/system.reg")
                 assert f"agent:application:{assigned}" in request("list-v2")
+                for port in ports:
+                    assert docker("port", container, f"{port}/tcp").strip() == f"127.0.0.1:{port}"
+                assert docker("exec", container, "printenv", "PORT").strip() == str(ports[0])
+                assert docker("exec", container, "printenv", "RECTANGLE_PORTS").strip() == assigned
 
-            check_desktop(TOKEN, "1280x800", TOKEN, f"agent:application:{assigned}", check=install)
+            check_desktop(TOKEN, "1280x800", TOKEN, "agent:application:-", check=install)
             check_desktop(REOPENED, "1280x800", REOPENED, TOKEN, check=reopened)
         finally:
             for token in (TOKEN, REOPENED):

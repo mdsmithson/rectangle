@@ -30,7 +30,7 @@ pub struct Session {
 pub enum StartPage<'a> {
     Url(&'a str),
     Search(&'a str),
-    Agent(&'a str, u16, bool),
+    Agent(&'a str, &'a crate::ports::Ports, bool),
 }
 
 pub fn ssh_command(
@@ -221,13 +221,13 @@ impl Session {
             StartPage::Search(query) => {
                 remote.push_str(&format!(" search:{}", crate::saved::encode(query)));
             }
-            StartPage::Agent(image, port, file_manager) => {
+            StartPage::Agent(image, ports, file_manager) => {
                 if !matches!(image, "demo" | "codex" | "application")
                     && !crate::saved::valid_id(image)
                 {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                remote.push_str(&format!(" agent:{image}:{port}"));
+                remote.push_str(&format!(" agent:{image}:{}", ports.wire()));
                 if file_manager {
                     remote.push_str(":files");
                 }

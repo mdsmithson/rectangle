@@ -8,7 +8,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -48,44 +47,6 @@ def write(path, value):
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
-
-
-def free_port(saved):
-    used = set()
-    for entry in saved.iterdir():
-        if ID.fullmatch(entry.name) and entry.is_file():
-            fields = entry.read_text().split()
-            if len(fields) > 1 and fields[1].startswith("agent:"):
-                used.add(int(fields[1].split(":")[2]))
-    ids = docker("ps", "-q").splitlines()
-    for offset in range(0, len(ids), 100):
-        records = docker("inspect", "-f", "{{json .HostConfig.PortBindings}}", *ids[offset:offset + 100])
-        for record in records.splitlines():
-            for protocol, bindings in (json.loads(record) or {}).items():
-                if protocol.endswith("/tcp"):
-                    used.update(int(item["HostPort"]) for item in (bindings or [])
-                                if item.get("HostPort", "").isdigit())
-    ipv6 = False
-    try:
-        with socket.socket(socket.AF_INET6) as probe:
-            probe.bind(("::", 0))
-            ipv6 = True
-    except OSError:
-        pass
-    for port in range(4000, 65536):
-        if port in used:
-            continue
-        try:
-            with socket.socket() as probe:
-                probe.bind(("0.0.0.0", port))
-            if ipv6:
-                with socket.socket(socket.AF_INET6) as probe:
-                    probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                    probe.bind(("::", port))
-            return port
-        except OSError:
-            continue
-    raise ValueError("No unused Agent port is available.")
 
 
 COPY = """
@@ -149,13 +110,12 @@ def clone(token, encoded, helper_image, startup=""):
         volume = "rectangle-profile-" + identity
         page = ""
         if role == "agent":
-            port = free_port(saved)
             prefix = "rectangle-agent:"
             image = info["Config"]["Image"].removeprefix(prefix)
             flavor = labels.get("rectangle.agent-flavor")
             if flavor not in {"codex", "application"}:
                 flavor = "codex" if info["Config"]["Image"].startswith("rectangle-codex:") else "demo"
-            page = f"agent:{image if ID.fullmatch(image) else flavor}:{port}"
+            page = f"agent:{image if ID.fullmatch(image) else flavor}:-"
             if labels.get("rectangle.agent-view") == "files":
                 page += ":files"
         else:

@@ -63,6 +63,14 @@ wait_for_lock() {
         sleep .1
     done
 }
+agent_bind_ip() {
+    if [ -f "$config/agent-bind-ip" ]; then
+        IFS= read -r address < "$config/agent-bind-ip" || exit 1
+        printf '%s\n' "$address"
+    else
+        printf '127.0.0.1\n'
+    fi
+}
 valid_memory_mib() {
     case $1 in ''|0*|*[!0-9]*) return 1 ;; esac
     [ "${#1}" -le 7 ] && [ "$1" -ge 256 ] && [ "$1" -le 1048576 ]
@@ -132,59 +140,10 @@ check_live() {
     test "$(docker inspect -f '{{if .State.Running}}{{index .Config.Labels "rectangle.profile"}}{{end}}' "rectangle-tab-$1" 2>/dev/null || :)" = "$2"
 }
 case $requested in
-    agent-next-port)
-        bind_ip=127.0.0.1
-        if [ -f "$config/agent-bind-ip" ]; then
-            IFS= read -r bind_ip < "$config/agent-bind-ip" || exit 1
-        fi
-        exec python3 -I -c '
-import errno, ipaddress, json, socket, subprocess, sys
-
-try:
-    address = ipaddress.IPv4Address(sys.argv[1])
-    if address.is_unspecified or address.is_multicast:
-        raise ValueError("invalid Agent bind address")
-    with socket.socket() as probe:
-        probe.bind((str(address), 0))
-    ids = subprocess.check_output(["docker", "ps", "-q"], text=True, timeout=8).split()
-    used = set()
-    for offset in range(0, len(ids), 200):
-        records = subprocess.check_output(
-            ["docker", "inspect", "-f", "[{{json .HostConfig.PortBindings}},{{json .NetworkSettings.Ports}}]", *ids[offset:offset+200]],
-            text=True, timeout=8)
-        for line in records.splitlines():
-            for bindings in json.loads(line):
-                for kind, publications in (bindings or {}).items():
-                    if kind.endswith("/tcp"):
-                        used.update(int(item["HostPort"]) for item in (publications or [])
-                                    if item.get("HostPort", "").isdigit())
-    families = [(socket.AF_INET, "0.0.0.0")]
-    try:
-        with socket.socket(socket.AF_INET6) as probe:
-            probe.bind(("::", 0))
-        families.append((socket.AF_INET6, "::"))
-    except OSError:
-        pass
-    for port in range(4000, 65536):
-        if port in used:
-            continue
-        try:
-            for family, interface in families:
-                with socket.socket(family) as probe:
-                    if family == socket.AF_INET6:
-                        probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                    probe.bind((interface, port))
-        except OSError as error:
-            if error.errno in (errno.EADDRINUSE, errno.EACCES):
-                continue
-            raise
-        print(f"RECTAGENTPORT1 {port}")
-        break
-    else:
-        sys.exit("No free Agent TCP port was found from 4000 to 65535.")
-except (OSError, ValueError, subprocess.SubprocessError) as error:
-    sys.exit(f"Could not find a free Agent port: {error}")
-' "$bind_ip" ;;
+    agent-next-port|'agent-next-port '*)
+        excluded=-
+        if [ "$requested" != agent-next-port ]; then excluded=${requested#* }; fi
+        exec python3 -I "$assets/agent_ports.py" suggest "$saved" "$excluded" "" "$(agent_bind_ip)" ;;
     'server-update '*)
         fields=${requested#* }; revision=${fields%% *}; target=${fields#* }
         [ "$fields" != "$revision" ] && [ -f "$assets/server-update.py" ] ||
@@ -239,19 +198,23 @@ except (OSError, ValueError, subprocess.SubprocessError) as error:
             # A live container is still resumable if its expiry worker did not clean it up.
             if [ "$expiry" -le "$now" ]; then expiry=0; fi
             printf '%s %s %s %s' "$id" "$title" "$keep" "$expiry"
-            agent_port=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-port"}}' "rectangle-tab-$id" 2>/dev/null || :)
+            agent_ports=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-ports"}}' "rectangle-tab-$id" 2>/dev/null || :)
+            if [ -z "$agent_ports" ]; then
+                agent_ports=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-port"}}' "rectangle-tab-$id" 2>/dev/null || :)
+            fi
             case $layout in left|right|tl|tr|bl|br) ;; *) layout=- ;; esac
-            if [ "$layout" != - ] || [ -n "$agent_port$always_on" ]; then printf ' %s' "$layout"; fi
-            if [ -n "$agent_port" ]; then printf ' %s' "$agent_port"; fi
-            if [ -n "$agent_port" ]; then
+            if [ "$layout" != - ] || [ -n "$agent_ports$always_on" ]; then printf ' %s' "$layout"; fi
+            if [ -n "$agent_ports" ]; then
+                [ "$agent_ports" != - ] || agent_ports=none
+                printf ' %s' "$agent_ports"
                 flavor=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-flavor"}}' "rectangle-tab-$id")
                 case $flavor in codex|application) printf ' %s' "$flavor" ;; esac
             fi
             if [ -n "$always_on" ]; then
-                [ -n "$agent_port" ] || printf ' -'
+                [ -n "$agent_ports" ] || printf ' -'
                 printf ' %s' "$always_on"
             fi
-            if [ -n "$agent_port" ] && [ "$(docker inspect -f '{{index .Config.Labels "rectangle.agent-view"}}' "rectangle-tab-$id")" = files ]; then
+            if [ -n "$agent_ports" ] && [ "$(docker inspect -f '{{index .Config.Labels "rectangle.agent-view"}}' "rectangle-tab-$id")" = files ]; then
                 printf ' files'
             fi
             printf '\n'
@@ -451,6 +414,21 @@ EOF
         [ -f "$assets/clone-tab.py" ] || { echo 'Update this server to clone tabs.' >&2; exit 1; }
         park_lock
         exec python3 -I "$assets/clone-tab.py" "$token" "$title" "$rectangle_agent_image" "$page" ;;
+    'startup-ports '*)
+        fields=${requested#* }; id=${fields%% *}; ports=${fields#* }
+        valid_token "$id" && [ "$fields" != "$id" ] || bad_resolution
+        metadata_lock
+        [ -f "$saved/$id" ] || { echo 'This saved session no longer exists.' >&2; exit 1; }
+        IFS=' ' read -r title previous < "$saved/$id"
+        case $previous in agent:*) ;; *) echo 'Only Agent and Application tabs can publish ports.' >&2; exit 1 ;; esac
+        agent=${previous#agent:}; flavor=${agent%%:*}
+        suffix=
+        case $previous in *:files) suffix=:files ;; esac
+        python3 -I "$assets/agent_ports.py" edit "$saved" "$ports" "$id" "$(agent_bind_ip)"
+        printf '%s agent:%s:%s%s\n' "$title" "$flavor" "$ports" "$suffix" > "$saved/.$id"
+        mv -f -- "$saved/.$id" "$saved/$id"
+        printf 'OK\n'
+        exit ;;
     'startup-page '*)
         fields=${requested#* }; id=${fields%% *}; page=${fields#* }
         valid_token "$id" || bad_resolution
@@ -487,13 +465,22 @@ EOF
             page=
             if [ "$role" = agent ]; then
                 agent_image=$(docker inspect -f '{{.Config.Image}}' "$container")
-                port=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-port"}}' "$container")
+                ports=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-ports"}}' "$container")
+                if [ -z "$ports" ]; then
+                    ports=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-port"}}' "$container")
+                fi
+                if [ -f "$saved/$id" ]; then
+                    IFS=' ' read -r previous_title previous < "$saved/$id"
+                    case $previous in
+                        agent:*) configured=${previous#agent:}; configured=${configured#*:}; ports=${configured%%:*} ;;
+                    esac
+                fi
                 case $agent_image in
                     rectangle-agent:build-*) agent_image=rectangle-agent:demo ;;
                     rectangle-codex:*) agent_image=rectangle-agent:codex ;;
                     rectangle-application:*) agent_image=rectangle-agent:application ;;
                 esac
-                page="agent:${agent_image#rectangle-agent:}:$port"
+                page="agent:${agent_image#rectangle-agent:}:$ports"
                 if [ "$(docker inspect -f '{{index .Config.Labels "rectangle.agent-view"}}' "$container")" = files ]; then
                     page="$page:files"
                 fi
@@ -851,17 +838,17 @@ saved_id=
 startup_page=
 website_theme=
 search_terms=
-agent_port=
+image_id=
+agent_ports=-
+publish_ports=
 agent_view=freebuff
 memory_mib=3072
 image=$rectangle_browser_image
 parse_agent() {
-    agent=${1#agent:}; image_id=${agent%%:*}; agent_port=${agent#*:}
+    agent=${1#agent:}; image_id=${agent%%:*}; agent_ports=${agent#*:}
     [ "$agent" != "$image_id" ] || bad_resolution
-    case $agent_port in *:files) agent_port=${agent_port%:files}; agent_view=files ;; esac
-    case $agent_port in ''|0*|*[!0-9]*) bad_resolution ;; esac
-    [ "${#agent_port}" -le 5 ] && [ "$agent_port" -ge 1024 ] && [ "$agent_port" -le 65535 ] ||
-        { echo 'Choose an Agent port from 1024 to 65535.' >&2; exit 1; }
+    case $agent_ports in *:files) agent_ports=${agent_ports%:files}; agent_view=files ;; esac
+    publish_ports=$(python3 -I "$assets/agent_ports.py" parse "$saved" "$agent_ports")
     case $image_id in
         demo) image=$rectangle_agent_image ;;
         codex) image=$rectangle_codex_image ;;
@@ -945,6 +932,7 @@ egress_started=false
 profile_id=${saved_id:-$token}
 volume=
 cleanup() {
+    exec 8>&-
     park_lock
     if [ -n "${reservation:-}" ] && [ -f "$reservation/parked" ]; then return; fi
     if [ "$browser_started" = true ]; then docker rm -f "$name" >/dev/null 2>&1 || :; fi
@@ -1008,7 +996,7 @@ fi
 set --
 network=unconfigured
 vpn_profile="$config/vpn/client.ovpn"
-if [ -n "$agent_port" ]; then
+if [ -n "$image_id" ]; then
     [ ! -f "$config/offline" ] || { echo 'Agent cannot start while this host is offline.' >&2; exit 1; }
     network=agent
 elif [ -f "$config/offline" ]; then
@@ -1071,11 +1059,11 @@ elif [ -f "$config/cloud-egress" ]; then
     network=cloud
     set -- --mount "type=bind,source=$runtime/socket,target=/run/rectangle,readonly"
 fi
-# No published ports, devices, shared IPC, or Docker socket in the guest.
+# The display stays private. Publish only explicitly selected service ports.
 # The SSH session owns the containers and the exit trap removes them.
 browser_started=true
 if [ -n "$volume" ]; then
-    if [ -n "$agent_port" ]; then
+    if [ -n "$image_id" ]; then
         if [ -z "$saved_id" ]; then init_agent_volume "$profile_id"; fi
         set -- "$@" --mount "type=volume,source=$volume,target=/agent/home"
         if [ -n "$saved_id" ] && [ -f "$config/smb/shares.json" ] && [ -f "$assets/smb.py" ]; then
@@ -1092,33 +1080,25 @@ EOF
 fi
 role=browser
 network_mode=none
-if [ -n "$agent_port" ]; then
+if [ -n "$image_id" ]; then
     role=agent
-    bind_ip=127.0.0.1
-    if [ -f "$config/agent-bind-ip" ]; then
-        IFS= read -r bind_ip < "$config/agent-bind-ip" || exit 1
+    if [ -n "$publish_ports" ]; then
+        metadata_lock
+        bind_ip=$(agent_bind_ip)
+        python3 -I "$assets/agent_ports.py" launch "$saved" "$agent_ports" "$saved_id" "$bind_ip"
+        for port in $publish_ports; do
+            set -- "$@" --publish "$bind_ip:$port:$port/tcp"
+        done
+        first_port=${publish_ports%% *}
+        set -- "$@" --label "rectangle.agent-port=$first_port" \
+            --env "PORT=$first_port" --env "RECTANGLE_PORTS=$agent_ports"
     fi
-    python3 -I -c '
-import errno, ipaddress, socket, sys
-try:
-    address = ipaddress.IPv4Address(sys.argv[1])
-    assert not (address.is_unspecified or address.is_multicast)
-    with socket.socket() as sock:
-        sock.bind((str(address), int(sys.argv[2])))
-except (ValueError, AssertionError):
-    sys.exit("Invalid Agent bind address on this host.")
-except OSError as err:
-    if err.errno == errno.EADDRINUSE:
-        sys.exit(f"Port {sys.argv[2]} is already in use on this host. Choose a different port.")
-    sys.exit(f"Could not bind Agent port {sys.argv[2]} to {sys.argv[1]}: {err.strerror}.")
-' "$bind_ip" "$agent_port"
     network_mode=bridge
     if [ "$image_id" = application ]; then
         # Debian Wine checks /run/user/<uid> even when TMPDIR is set.
         set -- "$@" --tmpfs /run/user/10001:rw,nosuid,nodev,noexec,size=16m,mode=0700,uid=10001,gid=10001
     fi
-    set -- "$@" --publish "$bind_ip:$agent_port:$agent_port/tcp" \
-        --label "rectangle.agent-port=$agent_port" --env "PORT=$agent_port" \
+    set -- "$@" --label "rectangle.agent-ports=$agent_ports" \
         --label "rectangle.agent-flavor=$image_id" \
         --label "rectangle.agent-view=$agent_view" --env "RECTANGLE_AGENT_VIEW=$agent_view" \
         --label rectangle.agent-storage=volume --env HOME=/agent/home \
@@ -1140,15 +1120,16 @@ if ! launch=$(docker run --rm --detach --init --pull=never --name "$name" --labe
     --memory "${memory_mib}m" --cpus 2 --pids-limit 512 --shm-size 256m \
     --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 --log-driver none \
     "$@" "$image" 2>&1); then
-    if [ -n "$agent_port" ]; then
+    if [ -n "$publish_ports" ]; then
         case $launch in
             *'address already in use'*|*'port is already allocated'*)
-                echo "Port $agent_port is already in use on this host. Choose a different port." >&2
+                echo "A requested port ($agent_ports) is already in use. Choose a different port." >&2
                 exit 1 ;;
         esac
     fi
     printf '%s\n' "$launch" >&2
     exit 1
 fi
+exec 8>&-
 if [ -n "${reservation:-}" ]; then printf '%s\n' "$runtime" > "$reservation/runtime"; fi
 attach_browser
