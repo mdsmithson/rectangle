@@ -417,7 +417,7 @@ impl Rectangle {
                     .any(|tab| self.workspace_key(tab).as_ref() == Some(&key))
                 {
                     self.workspace_state.opening = Some(key);
-                    if entry.agent_port.is_some() {
+                    if entry.agent_ports.is_some() {
                         self.request(
                             ctx,
                             Job::PrepareAgentMedia(backend, entry.clone(), snap),
@@ -769,7 +769,7 @@ mod tests {
                     title: "Agent".into(),
                     codex: false,
                     application: false,
-                    agent_port: Some(4007),
+                    agent_ports: crate::ports::Ports::from_wire("4007"),
                     file_manager: false,
                     always_on: true,
                     snap: Some(Snap::Left),

@@ -1,4 +1,4 @@
-use crate::session::ssh_command;
+use crate::{ports::Ports, session::ssh_command};
 use std::{
     io::{self, Read, Write},
     path::Path,
@@ -13,7 +13,7 @@ pub struct Entry {
     pub id: String,
     pub title: String,
     pub startup_page: String,
-    pub agent_port: Option<u16>,
+    pub agent_ports: Option<Ports>,
     pub file_manager: bool,
 }
 
@@ -21,7 +21,7 @@ pub struct Entry {
 pub struct Parked {
     pub codex: bool,
     pub application: bool,
-    pub agent_port: Option<u16>,
+    pub agent_ports: Option<Ports>,
     pub file_manager: bool,
     pub always_on: bool,
     pub snap: Option<crate::tiling::Snap>,
@@ -50,7 +50,11 @@ pub fn parse_parked(output: &str) -> io::Result<Vec<Parked>> {
             Some(Parked {
                 codex: layout.iter().skip(2).any(|item| *item == "codex"),
                 application: layout.iter().skip(2).any(|item| *item == "application"),
-                agent_port: layout.get(1).and_then(|port| port.parse().ok()),
+                agent_ports: match layout.get(1) {
+                    None | Some(&"-") => None,
+                    Some(&"none") => Some(Ports::default()),
+                    Some(port) => Some(Ports::from_wire(port)?),
+                },
                 always_on: layout.iter().skip(2).any(|item| *item == "always-on"),
                 file_manager: layout.iter().skip(2).any(|item| *item == "files"),
                 snap: layout
@@ -74,11 +78,11 @@ fn parked_list_preserves_always_on_and_reads_legacy_records() {
     ))
     .unwrap();
     assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].agent_port, Some(8080));
+    assert_eq!(entries[0].agent_ports, Ports::from_wire("8080"));
     assert!(entries[0].always_on);
     assert!(!entries[1].always_on);
     assert!(entries[2].always_on);
-    assert_eq!(entries[2].agent_port, None);
+    assert_eq!(entries[2].agent_ports, None);
     assert_eq!(entries[2].snap, Some(crate::tiling::Snap::Left));
 }
 
@@ -91,7 +95,7 @@ fn codex_sessions_keep_their_app_when_saved_and_parked() {
     ))
     .unwrap();
     assert!(saved[0].codex && saved[0].file_manager);
-    assert_eq!(saved[0].agent_port, Some(4007));
+    assert_eq!(saved[0].agent_ports, Ports::from_wire("4007"));
     let parked = parse_parked(&format!(
         "RECTPARK1\n{id} 436f646578 {id} 0 - 4007 codex always-on files\n"
     ))
@@ -107,14 +111,34 @@ fn application_sessions_keep_the_desktop_when_saved_and_parked() {
     ))
     .unwrap();
     assert!(saved[0].application && !saved[0].codex && !saved[0].file_manager);
-    assert_eq!(saved[0].agent_port, Some(4010));
+    assert_eq!(saved[0].agent_ports, Ports::from_wire("4010"));
 
     let parked = parse_parked(&format!(
         "RECTPARK1\n{id} 47616d6573 {id} 0 - 4010 application always-on\n"
     ))
     .unwrap();
     assert!(parked[0].application && parked[0].always_on);
-    assert_eq!(parked[0].agent_port, Some(4010));
+    assert_eq!(parked[0].agent_ports, Ports::from_wire("4010"));
+}
+
+#[test]
+fn portless_and_multiport_agents_keep_their_tab_type() {
+    let id = "1234567890abcdef1234567890abcdef";
+    let saved = parse(&format!(
+        "RECTSAVED2\n{id} 546162 agent:demo:-:files\n{id} 546162 agent:application:4002,8080\n"
+    ))
+    .unwrap();
+    assert_eq!(saved[0].agent_ports, Some(Ports::default()));
+    assert!(saved[0].file_manager);
+    assert_eq!(saved[1].agent_ports, Ports::from_wire("4002,8080"));
+    let parked = parse_parked(&format!(
+        "RECTPARK1\n{id} 546162 {id} 0 - none codex always-on\n{id} 546162 {id} 0 - 4002,8080 application\n"
+    ))
+    .unwrap();
+    assert!(parked[0].codex && parked[0].always_on);
+    assert_eq!(parked[0].agent_ports, Some(Ports::default()));
+    assert!(parked[1].application);
+    assert_eq!(parked[1].agent_ports, Ports::from_wire("4002,8080"));
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -162,13 +186,13 @@ pub fn parse(output: &str) -> io::Result<Vec<Entry>> {
             let name = decode(name, 160)?;
             title(&name)?;
             let file_manager = page.starts_with("agent:") && page.ends_with(":files");
-            let agent_port = if let Some(agent) = page.strip_prefix("agent:") {
+            let agent_ports = if let Some(agent) = page.strip_prefix("agent:") {
                 let agent = agent.strip_suffix(":files").unwrap_or(agent);
                 let (image, port) = agent.split_once(':')?;
                 if !matches!(image, "demo" | "codex" | "application") && !valid_id(image) {
                     return None;
                 }
-                Some(port.parse::<u16>().ok().filter(|port| *port >= 1024)?)
+                Some(Ports::from_wire(port)?)
             } else {
                 None
             };
@@ -178,7 +202,7 @@ pub fn parse(output: &str) -> io::Result<Vec<Entry>> {
                 id: id.to_owned(),
                 title: name,
                 startup_page: decode(page, 4096).unwrap_or_default(),
-                agent_port,
+                agent_ports,
                 file_manager,
             })
         })();
