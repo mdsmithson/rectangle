@@ -368,7 +368,14 @@ struct AgentMemoryDraft {
     tab: u64,
     data: AgentMemory,
     mib: u64,
-    message: Option<(String, bool)>,
+    error: Option<String>,
+}
+
+enum MemoryDialogAction {
+    KeepOpen,
+    Apply,
+    Refresh,
+    Close,
 }
 
 #[derive(Clone, Copy)]
@@ -1869,24 +1876,16 @@ impl Rectangle {
                         tab,
                         mib: data.limit.div_ceil(AgentMemory::MIB),
                         data,
-                        message: None,
+                        error: None,
                     }));
                 }
                 Ok(())
             }),
             Job::SetAgentMemory(mut draft) => {
-                match result.and_then(|data| AgentMemory::parse(&data)) {
-                    Ok(data) => {
-                        draft.data = data;
-                        draft.mib = data.limit.div_ceil(AgentMemory::MIB);
-                        draft.message = Some((
-                            "Memory limit applied. The Agent is still running.".into(),
-                            false,
-                        ));
-                    }
-                    Err(error) => draft.message = Some((error.to_string(), true)),
-                }
-                if !self.quitting {
+                if let Err(error) = result.and_then(|data| AgentMemory::parse(&data))
+                    && !self.quitting
+                {
+                    draft.error = Some(error.to_string());
                     self.dialog = Some(Dialog::AgentMemory(draft));
                 }
                 Ok(())
@@ -2449,6 +2448,102 @@ impl Rectangle {
         choice
     }
 
+    fn agent_memory_dialog(&mut self, ctx: &egui::Context, mut draft: AgentMemoryDraft) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == draft.tab) else {
+            return;
+        };
+        let Some(session) = &tab.session else {
+            self.error = Some("This Agent is no longer running.".into());
+            return;
+        };
+        let gib = |bytes| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let viewport = egui::ViewportId::from_hash_of("Rectangle memory limit");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Agent memory limit")
+            .with_inner_size([440.0, 250.0])
+            .with_active(true)
+            .with_always_on_top()
+            .with_resizable(false);
+        let action = ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+            if ui
+                .input(|input| input.viewport().close_requested() || input.key_pressed(Key::Escape))
+            {
+                return MemoryDialogAction::Close;
+            }
+            let mut action = MemoryDialogAction::KeepOpen;
+            egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                ui.label(RichText::new(&tab.title).strong());
+                ui.label(format!(
+                    "{:.2} GiB used / {:.2} GiB limit · {:.2} GiB host RAM",
+                    gib(draft.data.usage),
+                    gib(draft.data.limit),
+                    gib(draft.data.host_total)
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("New limit");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut draft.mib)
+                                .range(256..=1_048_576)
+                                .suffix(" MiB"),
+                        )
+                        .changed()
+                    {
+                        draft.error = None;
+                    }
+                });
+                let validation = draft.data.check_limit(draft.mib);
+                if let Err(error) = validation {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.job.is_none() && validation.is_ok(),
+                            egui::Button::new("Apply"),
+                        )
+                        .clicked()
+                    {
+                        action = MemoryDialogAction::Apply;
+                    }
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("Refresh usage"))
+                        .clicked()
+                    {
+                        action = MemoryDialogAction::Refresh;
+                    }
+                    if ui.button("Close").clicked() {
+                        action = MemoryDialogAction::Close;
+                    }
+                });
+            });
+            action
+        });
+        let (job, command) = match action {
+            MemoryDialogAction::KeepOpen => {
+                self.dialog = Some(Dialog::AgentMemory(draft));
+                return;
+            }
+            MemoryDialogAction::Apply => {
+                let command = format!("agent-memory {} {}", session.token, draft.mib);
+                (Job::SetAgentMemory(draft), command)
+            }
+            MemoryDialogAction::Refresh => (
+                Job::AgentMemory(draft.tab),
+                format!("agent-memory {}", session.token),
+            ),
+            MemoryDialogAction::Close => {
+                ctx.request_repaint();
+                return;
+            }
+        };
+        self.request(ctx, job, tab.backend, &command);
+        ctx.request_repaint();
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(mut draft) = self.settings_edit.take() {
             use SettingsSection::{Connections, Proton, Startup, Updates};
@@ -2646,10 +2741,14 @@ impl Rectangle {
             }
             return;
         }
+        if let Dialog::AgentMemory(draft) = dialog {
+            self.agent_memory_dialog(ctx, draft);
+            return;
+        }
         let mut choice = 0;
         let heading = match dialog {
             Dialog::AgentInfo(info, ..) => info.label(),
-            Dialog::AgentMemory(_) => "Agent memory limit",
+            Dialog::AgentMemory(_) => unreachable!(),
             Dialog::Rename(..) => "Rename tab",
             Dialog::Clone(..) => "Clone tab",
             Dialog::Close(..) => "Close tab",
@@ -2678,43 +2777,7 @@ impl Rectangle {
                         }
                         return;
                     }
-                    Dialog::AgentMemory(draft) => {
-                        let gib = |bytes| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == draft.tab) {
-                            ui.label(RichText::new(&tab.title).strong());
-                        }
-                        ui.label(format!(
-                            "{:.2} GiB used / {:.2} GiB limit · {:.2} GiB host RAM",
-                            gib(draft.data.usage), gib(draft.data.limit), gib(draft.data.host_total)
-                        ));
-                        ui.horizontal(|ui| {
-                            ui.label("New limit");
-                            if ui.add(egui::DragValue::new(&mut draft.mib).range(256..=1_048_576).suffix(" MiB")).changed() {
-                                draft.message = None;
-                            }
-                        });
-                        ui.label("Decreasing the limit leaves less room for running processes.");
-                        let validation = draft.data.check_limit(draft.mib);
-                        if let Err(error) = validation {
-                            ui.colored_label(Color32::LIGHT_RED, error);
-                        }
-                        if let Some((message, error)) = &draft.message {
-                            ui.colored_label(if *error { Color32::LIGHT_RED } else { INK }, message);
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(self.job.is_none() && validation.is_ok(), egui::Button::new("Apply")).clicked() {
-                                choice = 1;
-                            }
-                            if ui.add_enabled(self.job.is_none(), egui::Button::new("Refresh usage")).clicked() {
-                                choice = 5;
-                            }
-                            if ui.button("Close").clicked() || ctx.input(|input| input.key_pressed(Key::Escape)) {
-                                choice = 3;
-                            }
-                        });
-                        return;
-                    }
-                    Dialog::NewTab(_) => unreachable!(),
+                    Dialog::AgentMemory(_) | Dialog::NewTab(_) => unreachable!(),
                     Dialog::Rename(_, name) | Dialog::Close(_, name) => {
                         ui.text_edit_singleline(name);
                     }
@@ -2855,26 +2918,6 @@ impl Rectangle {
             });
         match (choice, dialog) {
             (0, dialog) => self.dialog = Some(dialog),
-            (action @ (1 | 5), Dialog::AgentMemory(draft)) => {
-                if let Some(tab) = self.tabs.iter().find(|tab| tab.id == draft.tab)
-                    && let Some(session) = &tab.session
-                    && tab.agent_ports.is_some()
-                {
-                    let (job, cmd) = if action == 1 {
-                        let cmd = format!("agent-memory {} {}", session.token, draft.mib);
-                        (Job::SetAgentMemory(draft), cmd)
-                    } else {
-                        (
-                            Job::AgentMemory(draft.tab),
-                            format!("agent-memory {}", session.token),
-                        )
-                    };
-                    self.request(ctx, job, tab.backend, &cmd);
-                } else {
-                    self.error = Some("This Agent is no longer running.".into());
-                }
-            }
-            (3, Dialog::AgentMemory(_)) => {}
             (4, Dialog::Close(id, _)) => {
                 if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
                     self.park_tab(ctx, index);
@@ -4115,14 +4158,18 @@ impl Rectangle {
             .layout_no_wrap(label.clone(), font.clone(), INK);
         let browser = tab.agent_ports.is_none();
         let width = (text.size().x + if browser { 166.0 } else { 94.0 }).min(336.0);
-        let width = if ui.layout().is_horizontal() {
+        let width = if tab.detached.is_some() {
+            ui.available_width()
+        } else if ui.layout().is_horizontal() {
             width
         } else {
             width.min(ui.available_width().max(94.0))
         };
         let (_, outer) = ui.allocate_space(Vec2::new(width, 29.0));
+        // Leave the detached window's options button clear at the right edge.
+        let close_inset = if tab.detached.is_some() { 60.0 } else { 15.0 };
         let close_rect = Rect::from_center_size(
-            Pos2::new(outer.right() - 15.0, outer.center().y),
+            Pos2::new(outer.right() - close_inset, outer.center().y),
             Vec2::splat(22.0),
         );
         let detach_rect = close_rect.translate(Vec2::new(-24.0, 0.0));
@@ -5213,13 +5260,72 @@ mod tests {
             ..Default::default()
         };
         app.toggle_detached(&ctx, 0);
-        assert!(app.tabs[0].detached.is_some() && app.tabs[0].snap.is_none());
+        let detached = app.tabs[0].detached.as_ref().unwrap();
+        assert_eq!(detached.initial_size, [1920, 1080]);
+        assert!(detached.settings.hide_tab_bar && app.tabs[0].snap.is_none());
         assert_eq!(app.active, 1);
         app.toggle_detached(&ctx, 1);
         assert!(app.home);
         app.toggle_detached(&ctx, 0);
         assert!(app.tabs[0].detached.is_none() && !app.home);
         assert_eq!(app.tabs[app.active].id, 1);
+    }
+
+    #[test]
+    fn detached_tab_header_uses_the_available_width() {
+        let ctx = egui::Context::default();
+        let tab = Tab {
+            detached: Some(DetachedWindow::new(workspace::DetachedSettings::default())),
+            ..Default::default()
+        };
+        let mut result = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let width = ui.available_width();
+                let (_, _, header) = Rectangle::tab_header(ui, &tab, true, false, true, &mut None);
+                assert!(width > 336.0);
+                assert_eq!(header.width(), width);
+            },
+        );
+        result.textures_delta.clear();
+    }
+
+    #[test]
+    fn memory_limit_success_closes_the_dialog_and_failure_allows_retry() {
+        let ctx = egui::Context::default();
+        for success in [true, false] {
+            let (send, receive) = std::sync::mpsc::channel();
+            let draft = AgentMemoryDraft {
+                tab: 1,
+                data: AgentMemory {
+                    usage: 256 * AgentMemory::MIB,
+                    limit: 512 * AgentMemory::MIB,
+                    host_total: 1024 * AgentMemory::MIB,
+                },
+                mib: 768,
+                error: None,
+            };
+            send.send(if success {
+                Ok("RECTAGENTMEM1 268435456 805306368 1073741824".into())
+            } else {
+                Err(std::io::Error::other("Could not apply the memory limit."))
+            })
+            .unwrap();
+            let mut app = Rectangle {
+                job: Some((Job::SetAgentMemory(draft), receive)),
+                ..Default::default()
+            };
+            app.poll_job(&ctx);
+            if success {
+                assert!(app.dialog.is_none());
+            } else {
+                assert!(matches!(app.dialog, Some(Dialog::AgentMemory(draft))
+                    if draft.mib == 768 && draft.error.is_some()));
+            }
+        }
     }
 
     #[test]
