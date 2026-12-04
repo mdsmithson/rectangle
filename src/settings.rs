@@ -102,6 +102,17 @@ pub fn load_website_theme() -> io::Result<WebsiteTheme> {
     }
 }
 
+pub fn load_open_tabs_detached() -> io::Result<bool> {
+    match fs::read_to_string(path()?.with_file_name("open-tabs-detached.txt")) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn load_startup_page() -> io::Result<String> {
     match fs::read_to_string(path()?.with_file_name("startup-page.txt")) {
         Ok(page) => startup_page(&page),
@@ -205,6 +216,7 @@ pub fn save(
     secondary_key: &str,
     page: &str,
     theme: WebsiteTheme,
+    open_tabs_detached: bool,
 ) -> io::Result<()> {
     let dest = path()?;
     if !host.is_empty() {
@@ -221,7 +233,11 @@ pub fn save(
     )?;
     save_optional(&dest.with_file_name("oracle.txt"), "", "")?;
     write(&dest.with_file_name("startup-page.txt"), page)?;
-    write(&dest.with_file_name("website-theme.txt"), theme.as_str())
+    write(&dest.with_file_name("website-theme.txt"), theme.as_str())?;
+    write(
+        &dest.with_file_name("open-tabs-detached.txt"),
+        if open_tabs_detached { "true" } else { "false" },
+    )
 }
 
 fn save_optional(dest: &Path, host: &str, key: &str) -> io::Result<()> {

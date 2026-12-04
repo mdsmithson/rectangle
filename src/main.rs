@@ -76,6 +76,7 @@ struct Rectangle {
     home: bool,
     startup_page: String,
     website_theme: settings::WebsiteTheme,
+    open_tabs_detached: bool,
     settings_edit: Option<SettingsEdit>,
     entries: Vec<saved::Entry>,
     job: Option<(Job, std::sync::mpsc::Receiver<std::io::Result<String>>)>,
@@ -115,6 +116,7 @@ struct SettingsEdit {
     secondary_key: String,
     startup_page: String,
     website_theme: settings::WebsiteTheme,
+    open_tabs_detached: bool,
     section: SettingsSection,
     error: Option<String>,
 }
@@ -512,6 +514,13 @@ fn main() -> eframe::Result {
             error.or_else(|| Some(format!("Could not load the website theme: {err}"))),
         ),
     };
+    let (open_tabs_detached, error) = match settings::load_open_tabs_detached() {
+        Ok(enabled) => (enabled, error),
+        Err(err) => (
+            false,
+            error.or_else(|| Some(format!("Could not load the detached tabs setting: {err}"))),
+        ),
+    };
     let (agent_images, error) = match settings::agent_images() {
         Ok(images) => (images, error),
         Err(err) => (
@@ -556,6 +565,7 @@ fn main() -> eframe::Result {
                 identity,
                 startup_page,
                 website_theme,
+                open_tabs_detached,
                 agent_images,
                 secondary,
                 home: true,
@@ -1124,10 +1134,11 @@ impl Rectangle {
 
     fn place_new_tab(&mut self, count: usize, slot: Option<Snap>) {
         if self.tabs.len() > count
+            && let Some(tab) = self.tabs.last()
+            && tab.detached.is_none()
             && let Some(slot) = slot
         {
-            let id = self.tabs.last().unwrap().id;
-            self.place_in_vacant_tile(id, slot);
+            self.place_in_vacant_tile(tab.id, slot);
         }
     }
 
@@ -1274,9 +1285,6 @@ impl Rectangle {
             move || repaint.request_repaint(),
         ) {
             Ok(session) => {
-                if focus && let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.blur();
-                }
                 self.next_id += 1;
                 self.tabs.push(Tab {
                     id: self.next_id,
@@ -1312,10 +1320,7 @@ impl Rectangle {
                     started: Some(Instant::now()),
                     ..Default::default()
                 });
-                if focus {
-                    self.active = self.tabs.len() - 1;
-                    self.home = false;
-                }
+                self.present_new_tab(focus);
                 self.parked.retain(|parked| parked.token != entry.token);
                 self.error = None;
             }
@@ -1447,7 +1452,7 @@ impl Rectangle {
             return;
         }
         if connection.host.trim().is_empty() {
-            self.edit_settings();
+            self.edit_settings(ctx);
             return;
         }
         if let Some(index) = entry.as_ref().and_then(|entry| {
@@ -1457,7 +1462,7 @@ impl Rectangle {
                     && tab.session.is_some()
             })
         }) {
-            self.select_tab(index);
+            self.activate_open_tab(ctx, index);
             return;
         }
         let repaint = ctx.clone();
@@ -1504,9 +1509,6 @@ impl Rectangle {
             move || repaint.request_repaint(),
         ) {
             Ok(session) => {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.blur();
-                }
                 self.next_id += 1;
                 let title = entry.as_ref().map_or_else(
                     || format!("Tab {}", self.next_id),
@@ -1542,11 +1544,7 @@ impl Rectangle {
                     started: Some(Instant::now()),
                     ..Default::default()
                 });
-                if !self.workspace_state.applying {
-                    self.active = self.tabs.len() - 1;
-                    self.home = false;
-                    self.workspace_state.focus_pending = false;
-                }
+                self.present_new_tab(!self.workspace_state.applying);
                 if let Some(tab) = self.tabs.last()
                     && let Some(key) = self.workspace_key(tab)
                 {
@@ -1657,7 +1655,10 @@ impl Rectangle {
                     started: Some(Instant::now()),
                     ..Default::default()
                 });
-                self.select_tab(self.tabs.len() - 1);
+                if !self.detach_new_tab() {
+                    self.select_tab(self.tabs.len() - 1);
+                }
+                ctx.request_repaint();
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -1672,7 +1673,7 @@ impl Rectangle {
                 && tab.file_editor.is_none()
                 && tab.session.is_some()
         }) {
-            self.select_tab(existing);
+            self.activate_open_tab(ctx, existing);
             return;
         }
         if self.tabs.len() >= MAX_TABS {
@@ -1709,10 +1710,52 @@ impl Rectangle {
                     started: Some(Instant::now()),
                     ..Default::default()
                 });
-                self.select_tab(self.tabs.len() - 1);
+                if !self.detach_new_tab() {
+                    self.select_tab(self.tabs.len() - 1);
+                }
                 ctx.request_repaint();
             }
             Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn present_new_tab(&mut self, focus: bool) {
+        if self.detach_new_tab() || !focus {
+            return;
+        }
+        let index = self.tabs.len() - 1;
+        if self.active != index
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            tab.blur();
+        }
+        if !self.workspace_state.applying {
+            self.workspace_state.focus_pending = false;
+        }
+        self.active = index;
+        self.home = false;
+    }
+
+    fn detach_new_tab(&mut self) -> bool {
+        if !self.open_tabs_detached || self.workspace_state.applying {
+            return false;
+        }
+        let tab = self.tabs.last_mut().unwrap();
+        tab.detached = Some(DetachedWindow::new(workspace::DetachedSettings::default()));
+        tab.snap = None;
+        self.workspace_state.focus_pending = false;
+        true
+    }
+
+    fn activate_open_tab(&mut self, ctx: &egui::Context, index: usize) {
+        let tab = &self.tabs[index];
+        if tab.detached.is_some() {
+            ctx.send_viewport_cmd_to(
+                Self::floating_viewport(tab.id),
+                egui::ViewportCommand::Focus,
+            );
+        } else {
+            self.select_tab(index);
         }
     }
 
@@ -1732,9 +1775,14 @@ impl Rectangle {
         }
     }
 
-    fn edit_settings(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.blur();
+    fn settings_viewport() -> egui::ViewportId {
+        egui::ViewportId::from_hash_of("Rectangle Settings")
+    }
+
+    fn edit_settings(&mut self, ctx: &egui::Context) {
+        if self.settings_edit.is_some() {
+            ctx.send_viewport_cmd_to(Self::settings_viewport(), egui::ViewportCommand::Focus);
+            return;
         }
         let path = |key: &Option<std::path::PathBuf>| {
             key.as_ref()
@@ -1747,6 +1795,7 @@ impl Rectangle {
             secondary_key: path(&self.secondary.key),
             startup_page: self.startup_page.clone(),
             website_theme: self.website_theme,
+            open_tabs_detached: self.open_tabs_detached,
             section: if self.host.is_empty() && self.secondary.host.is_empty() {
                 SettingsSection::Connections
             } else {
@@ -1921,10 +1970,7 @@ impl Rectangle {
                             && tab.session.is_some()
                     }) {
                         if self.tabs[index].detached.is_some() {
-                            ctx.send_viewport_cmd_to(
-                                Self::floating_viewport(self.tabs[index].id),
-                                egui::ViewportCommand::Focus,
-                            );
+                            self.activate_open_tab(ctx, index);
                         } else if let Some(slot) = slot {
                             let id = self.tabs[index].id;
                             self.place_in_vacant_tile(id, slot);
@@ -2544,7 +2590,7 @@ impl Rectangle {
         ctx.request_repaint();
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn settings_window(&mut self, ctx: &egui::Context) {
         if let Some(mut draft) = self.settings_edit.take() {
             use SettingsSection::{Connections, Proton, Startup, Updates};
             let update_hosts: Vec<_> = [Backend::Primary, Backend::Secondary]
@@ -2558,13 +2604,18 @@ impl Rectangle {
             let key_path = |draft: &str| {
                 (!draft.trim().is_empty()).then(|| std::path::PathBuf::from(draft.trim()))
             };
-            egui::Window::new("Settings")
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    let width = (ctx.content_rect().width() - 72.0).clamp(300.0, 500.0);
-                    ui.set_width(width);
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Rectangle Settings")
+                .with_inner_size([530.0, 440.0])
+                .with_min_inner_size([400.0, 300.0])
+                .with_active(true)
+                .with_always_on_top();
+            ctx.show_viewport_immediate(Self::settings_viewport(), builder, |ui, _| {
+                cancel = ui.input(|input| {
+                    input.viewport().close_requested() || input.key_pressed(Key::Escape)
+                });
+                egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                    let width = ui.available_width();
                     ui.horizontal(|ui| {
                         for (section, label) in [
                             (Startup, "Startup"),
@@ -2580,9 +2631,11 @@ impl Rectangle {
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
                         .id_salt(draft.section as u8)
-                        .max_height((ctx.content_rect().height() - 185.0).clamp(160.0, 460.0))
+                        .max_height((ui.available_height() - 75.0).max(60.0))
                         .show(ui, |ui| match draft.section {
                             Startup => {
+                                ui.checkbox(&mut draft.open_tabs_detached, "Opening tabs always begins detached");
+                                ui.add_space(12.0);
                                 ui.heading("Startup page");
                                 ui.label(RichText::new("Opens when a new session starts.").color(MUTED));
                                 ui.add_space(8.0);
@@ -2636,9 +2689,10 @@ impl Rectangle {
                         if draft.section != Updates {
                             save = ui.add_enabled(self.job.is_none(), egui::Button::new("Save settings")).clicked();
                         }
-                        cancel = ui.button("Close").clicked();
+                        cancel |= ui.button("Close").clicked();
                     });
                 });
+            });
             if let Some(candidate) = update {
                 self.pending_update = Some(candidate);
                 self.quitting = true;
@@ -2672,6 +2726,7 @@ impl Rectangle {
                             draft.secondary_key.trim(),
                             &page,
                             draft.website_theme,
+                            draft.open_tabs_detached,
                         )?;
                         Ok(page)
                     });
@@ -2679,6 +2734,7 @@ impl Rectangle {
                     Ok(page) => {
                         self.startup_page = page;
                         self.website_theme = draft.website_theme;
+                        self.open_tabs_detached = draft.open_tabs_detached;
                         if primary_changed {
                             self.proton = proton::Proton::default();
                             self.primary_memory = memory::HostMeter::default();
@@ -2707,7 +2763,13 @@ impl Rectangle {
             } else if !cancel {
                 self.settings_edit = Some(draft);
             }
+            if self.settings_edit.is_none() {
+                ctx.request_repaint();
+            }
         }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
@@ -3043,6 +3105,7 @@ impl eframe::App for Rectangle {
         });
         if !self.quitting {
             self.detached_windows(ui.ctx());
+            self.settings_window(ui.ctx());
             self.workspace_state.frozen = false;
             self.persist_workspace();
         }
@@ -3332,7 +3395,6 @@ impl Rectangle {
         let restoring = self.startup_pending(visible_backend);
         let mut block_input = restoring
             || self.dialog.is_some()
-            || self.settings_edit.is_some()
             || self.job.as_ref().is_some_and(|(job, _)| {
                 matches!(job, Job::Close(..) | Job::IdleSave(..) | Job::CloneTab(..))
             });
@@ -3596,7 +3658,7 @@ impl Rectangle {
                 self.refresh(&ctx);
             }
             if edit {
-                self.edit_settings();
+                self.edit_settings(&ctx);
             }
             if let Some((index, action)) = tab_action.take() {
                 if matches!(action, TabAction::PasteImage) {
@@ -3712,8 +3774,7 @@ impl Rectangle {
         {
             self.select_tab(*index);
         }
-        let show_cursor =
-            !block_input && !dragging && self.dialog.is_none() && self.settings_edit.is_none();
+        let show_cursor = !block_input && !dragging && self.dialog.is_none();
         let mut pane_action = None;
         let mut filled_vacancy = false;
         if tiled {
@@ -4781,7 +4842,7 @@ impl Rectangle {
         let main_bounds = ctx
             .input(|input| input.viewport().inner_rect)
             .map(|rect| rect * ctx.pixels_per_point());
-        let blocked = self.job.is_some() || self.dialog.is_some() || self.settings_edit.is_some();
+        let blocked = self.job.is_some() || self.dialog.is_some();
         let mut actions = Vec::new();
         let mut editors = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -5269,6 +5330,49 @@ mod tests {
         app.toggle_detached(&ctx, 0);
         assert!(app.tabs[0].detached.is_none() && !app.home);
         assert_eq!(app.tabs[app.active].id, 1);
+    }
+
+    #[test]
+    fn opening_detached_keeps_the_docked_selection_and_saved_workspace_layout() {
+        let mut app = Rectangle {
+            open_tabs_detached: true,
+            tabs: vec![
+                Tab {
+                    id: 1,
+                    ..Default::default()
+                },
+                Tab {
+                    id: 2,
+                    snap: Some(Snap::Right),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.present_new_tab(true);
+        app.place_new_tab(1, Some(Snap::Right));
+        assert!(app.tabs[1].detached.is_some());
+        assert!(app.tabs[1].snap.is_none());
+        assert_eq!(app.active, 0);
+
+        app.workspace_state.applying = true;
+        app.tabs.push(Tab {
+            id: 3,
+            ..Default::default()
+        });
+        app.present_new_tab(false);
+        assert!(app.tabs[2].detached.is_none());
+        assert_eq!(app.active, 0);
+
+        app.workspace_state.applying = false;
+        app.open_tabs_detached = false;
+        app.tabs.push(Tab {
+            id: 4,
+            ..Default::default()
+        });
+        app.present_new_tab(true);
+        assert!(app.tabs[3].detached.is_none());
+        assert_eq!(app.active, 3);
     }
 
     #[test]
