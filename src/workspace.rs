@@ -47,8 +47,8 @@ impl DetachedSettings {
 impl Default for DetachedSettings {
     fn default() -> Self {
         Self {
-            size: [960, 640],
-            hide_tab_bar: false,
+            size: [1920, 1080],
+            hide_tab_bar: true,
         }
     }
 }
