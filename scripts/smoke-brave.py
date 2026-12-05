@@ -22,9 +22,20 @@ class Page(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/html')
         self.end_headers()
         self.wfile.write(b\"""<!doctype html><style>html { background: #2374b0 }</style><script>
-            document.title = 'Rectangle ' + innerWidth + 'x' + innerHeight + ' ' +
-              (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+            const dark = matchMedia('(prefers-color-scheme: dark)');
+            function updateTitle() {
+              document.title = 'Rectangle ' + innerWidth + 'x' + innerHeight + ' ' +
+                (dark.matches ? 'dark' : 'light') + ' ' + location.pathname;
+            }
+            dark.addEventListener('change', updateTitle);
+            updateTitle();
         </script>\""")
+        if self.path == '/links':
+            self.wfile.write(b'<a style="position:fixed;top:25px;left:25px;color:white" href="/wishlist">Wishlist</a>'
+                             b'<a style="position:fixed;top:65px;left:25px;color:white" href="/wishlist" target="_blank">Open wishlist in a new page</a>')
+        elif self.path == '/wishlist':
+            self.wfile.write(b'<button style="position:fixed;top:25px;left:25px" onclick="window.close()">Close wishlist</button>')
+
 
 ThreadingHTTPServer(('127.0.0.1', 8199), Page).serve_forever()
 """
@@ -107,6 +118,24 @@ def smoke():
         send("reload")
         wait_for(lambda: read("cat", "/tmp/brave-smoke-requests").splitlines().count("/two"),
                  lambda count: count > previous)
+        def click(x, y):
+            docker("exec", CONTAINER, "xdotool", "mousemove", str(x), str(y), "click", "1")
+
+        def shown(path):
+            wait_for(state, lambda value: value.endswith(path))
+            wait_for(lambda: read("xdotool", "getactivewindow", "getwindowname"),
+                     lambda value: f" dark {path}" in value)
+
+        send(f"navigate {home}/links")
+        shown("/links")
+        click(45, 32)
+        shown("/wishlist")
+        send("back")
+        shown("/links")
+        click(45, 72)
+        shown("/wishlist")
+        click(45, 32)
+        shown("/links")
         navigation.stdin.close()
     docker("exec", CONTAINER, "touch", "/tmp/rectangle-navigation/shutdown")
     wait_for(lambda: read("sh", "-c", 'test ! -e /proc/"$(cat /tmp/rectangle-browser-pid)"/stat && echo closed'),
