@@ -181,7 +181,7 @@ impl Session {
             size,
             None,
             &StartPage::Url(String::new()),
-            crate::settings::WebsiteTheme::Default,
+            crate::settings::BrowserSettings::default(),
             repaint,
         )
     }
@@ -192,7 +192,7 @@ impl Session {
         size: Resolution,
         saved: Option<&str>,
         startup_page: &StartPage,
-        theme: crate::settings::WebsiteTheme,
+        browser: crate::settings::BrowserSettings,
         repaint: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let mut id = [0; 16];
@@ -202,9 +202,12 @@ impl Session {
             "exec ~/.local/bin/rectangle-session {}x{} {token}",
             size.0, size.1
         );
-        if theme != crate::settings::WebsiteTheme::Default {
+        if browser.engine == crate::settings::Browser::Brave {
+            remote.push_str(" browser:brave");
+        }
+        if browser.theme != crate::settings::WebsiteTheme::Default {
             remote.push_str(" theme:");
-            remote.push_str(theme.as_str());
+            remote.push_str(browser.theme.as_str());
         }
         if let Some(id) = saved {
             if !crate::saved::valid_id(id) {

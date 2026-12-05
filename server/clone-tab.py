@@ -72,7 +72,9 @@ shutil.rmtree(target / '.local', ignore_errors=True)
 shutil.copytree('/source', target, symlinks=True, dirs_exist_ok=True,
                 copy_function=checked, ignore=sockets)
 if sys.argv[1] == 'browser':
-    for name in ('lock', '.parentlock', 'parent.lock'):
+    for name in ('lock', '.parentlock', 'parent.lock',
+                 'brave/SingletonLock', 'brave/SingletonCookie', 'brave/SingletonSocket',
+                 'brave/DevToolsActivePort'):
         (target / name).unlink(missing_ok=True)
 """
 
@@ -124,7 +126,9 @@ def clone(token, encoded, helper_image, startup=""):
                 page = startup
             elif ID.fullmatch(profile) and (saved / profile).is_file():
                 fields = (saved / profile).read_text().split()
-                page = fields[1] if len(fields) == 2 else ""
+                page = fields[1].removeprefix("brave:") if len(fields) == 2 else ""
+            if labels.get("rectangle.browser") == "brave":
+                page = f"brave:{page}"
         helper = "rectangle-clone-" + identity
         paused = created = copy_started = published = False
         try:

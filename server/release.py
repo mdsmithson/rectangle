@@ -20,6 +20,8 @@ IMAGES = {
     "browser": ("Dockerfile", "firefox-policies.json", "rectangle-autoconfig.js",
                 "rectangle.cfg", "navigation-stream.py", "entrypoint", "audio-stream",
                 "clipboard-stream.py", "memory-stream.py", "demo.html"),
+    "brave": ("Dockerfile.brave", "brave-browser.py", "brave-policies.json", "navigation-stream.py",
+              "entrypoint", "audio-stream", "clipboard-stream.py", "memory-stream.py", "demo.html", ".dockerignore"),
     "agent": ("Dockerfile.agent", "agent-entrypoint", "agent-browser", "agent-browser.desktop",
               "agent-mimeapps.list", "clipboard-stream.py", "memory-stream.py"),
     "codex": ("Dockerfile.codex", "codex-entrypoint", "agent-browser", "agent-browser.desktop",
@@ -87,6 +89,8 @@ def stage_images(server):
     result = {}
     for name, inputs in IMAGES.items():
         if name == "application" and os.uname().machine not in {"x86_64", "amd64"}:
+            continue
+        if name == "brave" and os.uname().machine not in {"x86_64", "amd64", "aarch64", "arm64"}:
             continue
         if name == "smb" and not (ROOT / "smb/settings.json").is_file():
             continue
