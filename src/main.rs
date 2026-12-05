@@ -131,6 +131,7 @@ enum SettingsSection {
 
 enum TabAction {
     Select,
+    Restart,
     Close,
     Rename,
     Clone,
@@ -296,6 +297,7 @@ enum Job {
     ParkedList(Backend),
     OpenSaved(Backend, saved::Entry, Option<Snap>, bool),
     PrepareAgentMedia(Backend, saved::Entry, Option<Snap>),
+    RestartAgentMedia(u64),
     Park(u64, Backend, bool),
     StopParked(Backend),
     Close(u64, Backend),
@@ -454,7 +456,8 @@ struct Tab {
     started: Option<Instant>,
     last_input: Option<Instant>,
     ran: bool,
-    idle_stopped: bool,
+    restart_message: Option<&'static str>,
+    launch_page: Option<session::StartPage>,
     cursor: Option<Pos2>,
     buttons: u8,
     captured: bool,
@@ -606,9 +609,41 @@ fn startup_artwork_timing() {
 
 impl Tab {
     fn stop_for_idle(&mut self) {
+        if self.profile.is_none()
+            && let Some(page) = self
+                .navigation
+                .as_ref()
+                .and_then(navigation::Navigation::state)
+            && !page.url.is_empty()
+            && let Ok(url) = settings::startup_page(&page.url)
+        {
+            self.launch_page = Some(session::StartPage::Url(url));
+        }
+        self.stop_for_restart(IDLE_MESSAGE);
+    }
+
+    fn stop_for_restart(&mut self, message: &'static str) {
         self.close();
-        self.idle_stopped = true;
-        self.error = Some(IDLE_MESSAGE.into());
+        self.restart_message = Some(message);
+        self.error = None;
+    }
+
+    fn attach_restart(&mut self, session: std::io::Result<Session>) {
+        match session {
+            Ok(session) => {
+                self.session = Some(session);
+                self.started = Some(Instant::now());
+                self.ran = false;
+                self.error = None;
+                self.memory_failed = false;
+                self.audio_error = None;
+                self.clipboard_error = None;
+            }
+            Err(error) => {
+                self.started = None;
+                self.error = Some(error.to_string());
+            }
+        }
     }
 
     fn close(&mut self) {
@@ -662,6 +697,9 @@ impl Tab {
         if let Some(frame) = frame {
             if !self.ran {
                 self.ran = true;
+                if self.restart_message.take().is_some() && self.video_mode {
+                    session.send(rfb::encodings(true), false);
+                }
                 self.last_input = Some(Instant::now());
                 ctx.request_repaint();
             }
@@ -736,9 +774,9 @@ impl Tab {
                 .started
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(30))
             {
-                self.close();
-                self.error =
-                    Some("The remote browser did not send a display within 30 seconds.".into());
+                self.stop_for_restart(
+                    "The remote session did not send a display within 30 seconds.",
+                );
             } else {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
@@ -1272,6 +1310,26 @@ impl Rectangle {
             connection.host.trim(),
             entry.profile.as_deref().unwrap_or(&entry.token),
         );
+        let launch_page = entry.profile.is_none().then(|| {
+            if let Some(ports) = &entry.agent_ports {
+                session::StartPage::Agent(
+                    entry.agent_image.clone().unwrap_or_else(|| {
+                        if entry.application {
+                            "application"
+                        } else if entry.codex {
+                            "codex"
+                        } else {
+                            "demo"
+                        }
+                        .into()
+                    }),
+                    ports.clone(),
+                    entry.file_manager,
+                )
+            } else {
+                session::StartPage::Url(self.startup_page.clone())
+            }
+        });
         let repaint = ctx.clone();
         let resume = if takeover {
             Session::takeover
@@ -1291,6 +1349,7 @@ impl Rectangle {
                     backend,
                     connection,
                     title: entry.title,
+                    launch_page,
                     volume,
                     profile: entry.profile,
                     agent_ports: entry.agent_ports,
@@ -1352,7 +1411,8 @@ impl Rectangle {
             }
         }
         let mut save = None;
-        for tab in &mut self.tabs {
+        let mut stopped = Vec::new();
+        for tab in &self.tabs {
             if tab.always_on
                 || tab.agent_owner.is_some()
                 || tab.explorer.uploading()
@@ -1381,8 +1441,11 @@ impl Rectangle {
                     ));
                 }
             } else {
-                tab.stop_for_idle();
+                stopped.push(tab.id);
             }
+        }
+        for id in stopped {
+            self.stop_idle_group(id);
         }
         if let Some((id, backend, cmd)) = save {
             self.request(ctx, Job::IdleSave(id, backend), backend, &cmd);
@@ -1392,6 +1455,134 @@ impl Rectangle {
                 tab.last_input = Some(now);
                 ctx.request_repaint_after(IDLE_LIMIT);
             }
+        }
+    }
+
+    fn stop_idle_group(&mut self, owner: u64) {
+        for tab in &mut self.tabs {
+            if tab.id == owner || tab.agent_owner == Some(owner) {
+                tab.stop_for_idle();
+            }
+        }
+    }
+
+    fn restart_tab(&mut self, ctx: &egui::Context, index: usize) {
+        let tab = &self.tabs[index];
+        if self.job.is_some() || tab.restart_message.is_none() || tab.started.is_some() {
+            return;
+        }
+        let owner = self.agent_owner_index(index);
+        if owner != index && self.tabs[owner].session.is_some() {
+            self.tabs[index].started = Some(Instant::now());
+        } else {
+            let owner_id = self.tabs[owner].id;
+            let now = Instant::now();
+            for tab in &mut self.tabs {
+                if tab.id == owner_id
+                    || (tab.agent_owner == Some(owner_id) && tab.restart_message.is_some())
+                {
+                    tab.started = Some(now);
+                    tab.error = None;
+                }
+            }
+            let tab = &self.tabs[owner];
+            if let Some(profile) = &tab.profile
+                && tab.agent_ports.is_some()
+            {
+                self.request(
+                    ctx,
+                    Job::RestartAgentMedia(owner_id),
+                    tab.backend,
+                    &format!("agent-prepare-media {profile}"),
+                );
+            }
+            if self.job.is_none() {
+                self.launch_restart(ctx, owner);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn launch_restart(&mut self, ctx: &egui::Context, index: usize) {
+        let tab = &mut self.tabs[index];
+        let size = if tab.size == [0, 0] {
+            rfb::Resolution::FALLBACK
+        } else {
+            rfb::Resolution::fit(f32::from(tab.size[0]), f32::from(tab.size[1]))
+        };
+        let empty = session::StartPage::Url(String::new());
+        let page = if tab.profile.is_some() {
+            &empty
+        } else {
+            tab.launch_page.as_ref().unwrap_or(&empty)
+        };
+        let repaint = ctx.clone();
+        tab.attach_restart(Session::start_profile(
+            tab.connection.host.trim(),
+            tab.connection.key.as_deref(),
+            size,
+            tab.profile.as_deref(),
+            page,
+            if tab.agent_ports.is_some() {
+                settings::WebsiteTheme::Default
+            } else {
+                self.website_theme
+            },
+            move || repaint.request_repaint(),
+        ));
+        ctx.request_repaint();
+    }
+
+    fn poll_restarting_views(&mut self, ctx: &egui::Context) {
+        for index in 0..self.tabs.len() {
+            let tab = &self.tabs[index];
+            if tab.restart_message.is_none() || tab.started.is_none() || tab.session.is_some() {
+                continue;
+            }
+            let Some(owner_id) = tab.agent_owner else {
+                continue;
+            };
+            let Some(owner) = self.tabs.iter().find(|owner| owner.id == owner_id) else {
+                continue;
+            };
+            let session = match &owner.session {
+                Some(session) if owner.ran => session,
+                Some(_) => continue,
+                None if owner.started.is_some() => continue,
+                None => {
+                    self.tabs[index].attach_restart(Err(std::io::Error::other(
+                        "The parent Agent could not restart.",
+                    )));
+                    ctx.request_repaint();
+                    continue;
+                }
+            };
+            let repaint = ctx.clone();
+            let result = if let (Some(display), Some((directory, name))) =
+                (tab.file_editor, &tab.editor_file)
+            {
+                Session::agent_editor(
+                    tab.connection.host.trim(),
+                    tab.connection.key.as_deref(),
+                    &session.token,
+                    &files::FileEditor {
+                        directory: directory.clone(),
+                        name: name.clone(),
+                    },
+                    display,
+                    move || repaint.request_repaint(),
+                )
+            } else {
+                Session::agent_view(
+                    tab.connection.host.trim(),
+                    tab.connection.key.as_deref(),
+                    &session.token,
+                    tab.agent_view,
+                    move || repaint.request_repaint(),
+                )
+            };
+            self.tabs[index].attach_restart(result);
+            ctx.request_repaint();
         }
     }
 
@@ -1445,7 +1636,7 @@ impl Rectangle {
         ctx: &egui::Context,
         backend: Backend,
         entry: Option<saved::Entry>,
-        address: Option<session::StartPage<'_>>,
+        address: Option<session::StartPage>,
     ) {
         let connection = self.connection(backend);
         if self.tabs.len() >= MAX_TABS {
@@ -1474,33 +1665,35 @@ impl Rectangle {
             })
             .unwrap_or(rfb::Resolution::FALLBACK);
         let agent_ports = match &address {
-            Some(session::StartPage::Agent(_, ports, _)) => Some((*ports).clone()),
+            Some(session::StartPage::Agent(_, ports, _)) => Some(ports.clone()),
             _ => entry.as_ref().and_then(|entry| entry.agent_ports.clone()),
         };
         let file_manager = matches!(&address, Some(session::StartPage::Agent(_, _, true)))
             || entry.as_ref().is_some_and(|entry| entry.file_manager);
-        let codex = matches!(&address, Some(session::StartPage::Agent("codex", _, _)))
+        let codex = matches!(&address, Some(session::StartPage::Agent(image, _, _)) if image == "codex")
             || entry.as_ref().is_some_and(|entry| entry.codex);
         let application = matches!(
             &address,
-            Some(session::StartPage::Agent("application", _, _))
+            Some(session::StartPage::Agent(image, _, _)) if image == "application"
         ) || entry.as_ref().is_some_and(|entry| entry.application);
         if file_manager {
             size = rfb::Resolution::FALLBACK;
         } else if codex {
             size = rfb::Resolution(2560, 1440);
         }
-        let start = if agent_ports.is_some() && entry.is_some() {
-            session::StartPage::Url("")
-        } else {
-            address.unwrap_or(session::StartPage::Url(&self.startup_page))
-        };
+        let start = address.unwrap_or_else(|| {
+            session::StartPage::Url(if agent_ports.is_some() {
+                String::new()
+            } else {
+                self.startup_page.clone()
+            })
+        });
         match Session::start_profile(
             connection.host.trim(),
             connection.key.as_deref(),
             size,
             entry.as_ref().map(|entry| entry.id.as_str()),
-            start,
+            &start,
             if agent_ports.is_some() {
                 settings::WebsiteTheme::Default
             } else {
@@ -1539,8 +1732,10 @@ impl Rectangle {
                         AgentView::Freebuff
                     },
                     connection,
+                    launch_page: entry.is_none().then_some(start),
                     profile: entry.map(|entry| entry.id),
                     session: Some(session),
+                    size: [size.0, size.1],
                     started: Some(Instant::now()),
                     ..Default::default()
                 });
@@ -1671,9 +1866,12 @@ impl Rectangle {
             (tab.id == owner_id || tab.agent_owner == Some(owner_id))
                 && tab.agent_view == kind
                 && tab.file_editor.is_none()
-                && tab.session.is_some()
+                && (tab.session.is_some() || tab.restart_message.is_some())
         }) {
             self.activate_open_tab(ctx, existing);
+            if !self.workspace_state.applying {
+                self.restart_tab(ctx, existing);
+            }
             return;
         }
         if self.tabs.len() >= MAX_TABS {
@@ -1967,9 +2165,12 @@ impl Rectangle {
                     if let Some(index) = self.tabs.iter().position(|tab| {
                         tab.backend == backend
                             && tab.profile.as_deref() == Some(&entry.id)
-                            && tab.session.is_some()
+                            && (tab.session.is_some() || tab.restart_message.is_some())
                     }) {
-                        if self.tabs[index].detached.is_some() {
+                        if self.tabs[index].restart_message.is_some() {
+                            self.activate_open_tab(ctx, index);
+                            self.restart_tab(ctx, index);
+                        } else if self.tabs[index].detached.is_some() {
                             self.activate_open_tab(ctx, index);
                         } else if let Some(slot) = slot {
                             let id = self.tabs[index].id;
@@ -2094,14 +2295,23 @@ impl Rectangle {
                         "The server did not confirm the idle session was saved",
                     ));
                 }
-                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                    tab.stop_for_idle();
-                }
+                self.stop_idle_group(id);
                 if !self.quitting {
                     self.request(ctx, Job::List(backend), backend, "list-v2");
                 }
                 Ok(())
             }),
+            Job::RestartAgentMedia(id) => {
+                if !self.quitting
+                    && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+                {
+                    self.launch_restart(ctx, index);
+                    if let Err(problem) = result {
+                        self.error = Some(format!("SMB is still pending: {problem}"));
+                    }
+                }
+                Ok(())
+            }
             Job::AlwaysOn(id, enabled) => result.and_then(|data| {
                 if data.trim() != "OK" {
                     return Err(std::io::Error::other(
@@ -2238,7 +2448,7 @@ impl Rectangle {
             && let Some(tab) = self.tabs.get_mut(index)
         {
             tab.blur();
-            if tab.idle_stopped {
+            if tab.restart_message.is_some() && tab.session.is_none() {
                 self.close_tab(index);
                 return;
             }
@@ -2272,7 +2482,11 @@ impl Rectangle {
             ctx,
             backend,
             None,
-            Some(session::StartPage::Agent(id, ports, file_manager)),
+            Some(session::StartPage::Agent(
+                id.into(),
+                ports.clone(),
+                file_manager,
+            )),
         );
         if self.tabs.len() > count {
             self.tabs.last_mut().unwrap().title = name.into();
@@ -3324,12 +3538,12 @@ impl Rectangle {
         }
         if wrapped.is_some() || looks_like_url {
             match settings::startup_page(wrapped.as_deref().unwrap_or(input)) {
-                Ok(page) => self.open_tab(ctx, backend, None, Some(session::StartPage::Url(&page))),
+                Ok(page) => self.open_tab(ctx, backend, None, Some(session::StartPage::Url(page))),
                 Err(err) => self.error = Some(err.to_string()),
             }
         } else {
             let query = input.split_whitespace().collect::<Vec<_>>().join(" ");
-            self.open_tab(ctx, backend, None, Some(session::StartPage::Search(&query)));
+            self.open_tab(ctx, backend, None, Some(session::StartPage::Search(query)));
         }
         if self.tabs.len() > tab_count {
             self.new_tab_address.clear();
@@ -3405,6 +3619,7 @@ impl Rectangle {
         for tab in &mut self.tabs {
             tab.poll(&ctx);
         }
+        self.poll_restarting_views(&ctx);
         let disconnected: Vec<_> = self
             .tabs
             .iter()
@@ -3853,6 +4068,18 @@ impl Rectangle {
                         if drop.is_some() {
                             dropped_tab = drop;
                         }
+                    }
+                    if let Some(message) = tab.restart_message {
+                        if design::restart_tab(
+                            ui,
+                            message,
+                            tab.error.as_deref(),
+                            tab.started,
+                            !block_input && self.job.is_none(),
+                        ) {
+                            pane_action = Some((index, TabAction::Restart));
+                        }
+                        return;
                     }
                     if tab.agent_view == AgentView::Files
                         && let Some(session) = &tab.session
@@ -4674,6 +4901,7 @@ impl Rectangle {
         };
         match action {
             TabAction::Select => {}
+            TabAction::Restart => self.restart_tab(ctx, index),
             TabAction::ToggleDetached => self.toggle_detached(ctx, index),
             TabAction::PasteImage => {
                 ctx.memory_mut(|memory| {
@@ -4914,6 +5142,13 @@ impl Rectangle {
                     if let Some(action) = action {
                         actions.push((index, action));
                     }
+                }
+                if let Some(message) = tab.restart_message {
+                    if design::restart_tab(ui, message, tab.error.as_deref(), tab.started, !blocked)
+                    {
+                        actions.push((index, TabAction::Restart));
+                    }
+                    return;
                 }
                 if tab.agent_view == AgentView::Files
                     && let Some(session) = &tab.session
@@ -5169,21 +5404,12 @@ impl Rectangle {
         } else if let Some(error) = &tab.error {
             design::frame(design::SURFACE, 14, 15).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if tab.idle_stopped {
-                    ui.heading(error);
-                    ui.label(if tab.profile.is_some() {
-                        "Your session was saved. You can reopen it from Home."
-                    } else {
-                        "Open a new tab to continue browsing."
-                    });
+                ui.heading(if tab.ran {
+                    "Session disconnected"
                 } else {
-                    ui.heading(if tab.ran {
-                        "Session disconnected"
-                    } else {
-                        "Session could not start"
-                    });
-                    ui.label(RichText::new(error).color(Color32::LIGHT_RED));
-                }
+                    "Session could not start"
+                });
+                ui.label(RichText::new(error).color(Color32::LIGHT_RED));
             });
         }
     }
@@ -5551,28 +5777,61 @@ mod tests {
         let mut app = Rectangle {
             tabs: vec![
                 Tab {
+                    id: 1,
                     last_input: Some(now - IDLE_LIMIT),
                     ..Default::default()
                 },
                 Tab {
+                    id: 2,
                     last_input: Some(now - Duration::from_secs(1)),
                     ..Default::default()
                 },
                 Tab {
+                    id: 3,
                     agent_ports: Ports::from_wire("8080"),
                     always_on: true,
                     last_input: Some(now - IDLE_LIMIT),
+                    ..Default::default()
+                },
+                Tab {
+                    id: 4,
+                    agent_owner: Some(1),
                     ..Default::default()
                 },
             ],
             ..Default::default()
         };
         app.expire_idle_tabs(&egui::Context::default());
-        assert_eq!(app.tabs.len(), 3);
-        assert!(app.tabs[0].idle_stopped);
-        assert_eq!(app.tabs[0].error.as_deref(), Some(IDLE_MESSAGE));
-        assert!(!app.tabs[1].idle_stopped);
-        assert!(!app.tabs[2].idle_stopped);
+        assert_eq!(app.tabs.len(), 4);
+        assert_eq!(app.tabs[0].restart_message, Some(IDLE_MESSAGE));
+        assert!(app.tabs[1].restart_message.is_none());
+        assert!(app.tabs[2].restart_message.is_none());
+        assert_eq!(app.tabs[3].restart_message, Some(IDLE_MESSAGE));
+    }
+
+    #[test]
+    fn failed_restart_keeps_the_same_tab_and_allows_retry() {
+        let mut app = Rectangle {
+            tabs: vec![Tab {
+                id: 7,
+                title: "Work".into(),
+                profile: Some("a".repeat(32)),
+                snap: Some(Snap::Left),
+                restart_message: Some(IDLE_MESSAGE),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.restart_tab(&egui::Context::default(), 0);
+        assert_eq!(app.tabs.len(), 1);
+        let tab = &app.tabs[0];
+        assert_eq!(tab.id, 7);
+        assert_eq!(tab.title, "Work");
+        assert_eq!(tab.profile, Some("a".repeat(32)));
+        assert_eq!(tab.snap, Some(Snap::Left));
+        assert_eq!(tab.restart_message, Some(IDLE_MESSAGE));
+        assert!(tab.error.is_some());
+        assert!(tab.started.is_none());
     }
 
     #[test]

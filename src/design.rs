@@ -156,6 +156,85 @@ pub fn loading(ui: &mut egui::Ui, title: &str, elapsed: f32) {
         .request_repaint_after(std::time::Duration::from_millis(16));
 }
 
+pub fn restart_tab(
+    ui: &mut egui::Ui,
+    message: &str,
+    error: Option<&str>,
+    started: Option<std::time::Instant>,
+    enabled: bool,
+) -> bool {
+    let (pane, _) =
+        ui.allocate_exact_size(ui.available_size().max(Vec2::ZERO), egui::Sense::hover());
+    let mut clicked = false;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(pane.shrink(8.0))
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+        |ui| {
+            let heading = if started.is_some() {
+                "Restarting Tab…"
+            } else {
+                "Restart Tab"
+            };
+            let width = ui.available_width().clamp(0.0, 200.0);
+            let side = (pane.height() - 110.0).clamp(24.0, 160.0).min(width);
+            let height = side + 52.0;
+            ui.add_space(((pane.height() - height - 78.0) / 2.0).max(0.0));
+            let (rect, response) = ui.allocate_exact_size(
+                Vec2::new(width, height),
+                if enabled && started.is_none() {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    enabled && started.is_none(),
+                    heading,
+                )
+            });
+            let p = ui.painter();
+            let visuals = ui.style().interact(&response);
+            p.rect(
+                rect,
+                14,
+                visuals.bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                rect.center_top() + Vec2::new(0.0, 10.0),
+                Align2::CENTER_TOP,
+                heading,
+                FontId::proportional(19.0),
+                crate::INK,
+            );
+            spiral(
+                p,
+                Pos2::new(rect.center().x, rect.top() + 40.0 + side / 2.0),
+                side * 0.72,
+                started.map_or(0.0, |time| time.elapsed().as_secs_f32()),
+            );
+            clicked = response.clicked();
+            if enabled && started.is_none() && response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(message).color(crate::MUTED));
+            if let Some(error) = error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+        },
+    );
+    if started.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    clicked
+}
+
 pub fn remote_cursor(ui: &egui::Ui, rect: Rect, hotspot: Pos2) {
     let scale = 3.0 / ui.ctx().pixels_per_point();
     let points = [

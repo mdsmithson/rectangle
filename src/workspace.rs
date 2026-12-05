@@ -764,6 +764,7 @@ mod tests {
             startup::Snapshot {
                 entries: Some(vec![]),
                 parked: Some(vec![saved::Parked {
+                    agent_image: None,
                     token: "b".repeat(32),
                     profile: Some(root.key.profile.clone()),
                     title: "Agent".into(),

@@ -19,6 +19,7 @@ pub struct Entry {
 
 #[derive(Clone)]
 pub struct Parked {
+    pub agent_image: Option<String>,
     pub codex: bool,
     pub application: bool,
     pub agent_ports: Option<Ports>,
@@ -48,6 +49,10 @@ pub fn parse_parked(output: &str) -> io::Result<Vec<Parked>> {
             let name = decode(name, 160)?;
             title(&name)?;
             Some(Parked {
+                agent_image: layout.iter().skip(2).find_map(|field| {
+                    let id = field.strip_prefix("image:")?;
+                    valid_id(id).then(|| id.to_owned())
+                }),
                 codex: layout.iter().skip(2).any(|item| *item == "codex"),
                 application: layout.iter().skip(2).any(|item| *item == "application"),
                 agent_ports: match layout.get(1) {
@@ -67,6 +72,19 @@ pub fn parse_parked(output: &str) -> io::Result<Vec<Parked>> {
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+#[test]
+fn parked_custom_agent_reports_its_image_for_restart() {
+    let token = "1".repeat(32);
+    let image = "a".repeat(32);
+    let entries = parse_parked(&format!(
+        "RECTPARK1\n{token} 4167656e74 {token} 0 - none image:{image} files\n{token} 4167656e74 {token} 0 - none image:demo\n"
+    )).unwrap();
+    assert_eq!(entries[0].agent_image.as_deref(), Some(image.as_str()));
+    assert!(entries[0].file_manager);
+    assert!(entries[1].agent_image.is_none());
 }
 
 #[cfg(test)]
