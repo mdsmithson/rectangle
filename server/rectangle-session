@@ -208,7 +208,10 @@ case $requested in
                 [ "$agent_ports" != - ] || agent_ports=none
                 printf ' %s' "$agent_ports"
                 flavor=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-flavor"}}' "rectangle-tab-$id")
-                case $flavor in codex|application) printf ' %s' "$flavor" ;; esac
+                case $flavor in
+                    codex|application) printf ' %s' "$flavor" ;;
+                    *) if valid_token "$flavor"; then printf ' image:%s' "$flavor"; fi ;;
+                esac
             fi
             if [ -n "$always_on" ]; then
                 [ -n "$agent_ports" ] || printf ' -'

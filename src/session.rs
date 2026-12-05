@@ -27,10 +27,10 @@ pub struct Session {
     pub token: String,
 }
 
-pub enum StartPage<'a> {
-    Url(&'a str),
-    Search(&'a str),
-    Agent(&'a str, &'a crate::ports::Ports, bool),
+pub enum StartPage {
+    Url(String),
+    Search(String),
+    Agent(String, crate::ports::Ports, bool),
 }
 
 pub fn ssh_command(
@@ -180,7 +180,7 @@ impl Session {
             identity,
             size,
             None,
-            StartPage::Url(""),
+            &StartPage::Url(String::new()),
             crate::settings::WebsiteTheme::Default,
             repaint,
         )
@@ -191,7 +191,7 @@ impl Session {
         identity: Option<&std::path::Path>,
         size: Resolution,
         saved: Option<&str>,
-        startup_page: StartPage<'_>,
+        startup_page: &StartPage,
         theme: crate::settings::WebsiteTheme,
         repaint: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
@@ -214,21 +214,22 @@ impl Session {
             remote.push_str(id);
         }
         match startup_page {
-            StartPage::Url("") => {}
             StartPage::Url(page) => {
-                remote.push_str(&format!(" url:{}", crate::saved::encode(page)))
+                if !page.is_empty() {
+                    remote.push_str(&format!(" url:{}", crate::saved::encode(page)));
+                }
             }
             StartPage::Search(query) => {
                 remote.push_str(&format!(" search:{}", crate::saved::encode(query)));
             }
             StartPage::Agent(image, ports, file_manager) => {
-                if !matches!(image, "demo" | "codex" | "application")
+                if !matches!(image.as_str(), "demo" | "codex" | "application")
                     && !crate::saved::valid_id(image)
                 {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 remote.push_str(&format!(" agent:{image}:{}", ports.wire()));
-                if file_manager {
+                if *file_manager {
                     remote.push_str(":files");
                 }
             }
