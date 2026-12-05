@@ -8,13 +8,16 @@ import uuid
 SERVER = Path(__file__).resolve().parents[1] / "server"
 CONTAINER = f"rectangle-brave-smoke-{uuid.uuid4().hex[:12]}"
 FIXTURE = """
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != '/favicon.ico':
             with open('/tmp/brave-smoke-requests', 'a') as stream:
                 stream.write(self.path + '\\n')
+        if self.path == '/slow':
+            time.sleep(8)
         self.send_response(200)
         self.send_header('Content-Type', 'text/html')
         self.end_headers()
@@ -23,7 +26,7 @@ class Page(BaseHTTPRequestHandler):
               (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
         </script>\""")
 
-HTTPServer(('127.0.0.1', 8199), Page).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', 8199), Page).serve_forever()
 """
 
 
@@ -89,15 +92,15 @@ def smoke():
             navigation.stdin.flush()
 
         home = "http://127.0.0.1:8199"
-        send(f"navigate {home}/one")
-        wait_for(state, lambda value: value.endswith("/one"))
+        send(f"navigate {home}/slow")
+        wait_for(state, lambda value: value.endswith("/slow"))
         wait_for(lambda: read("xdotool", "getactivewindow", "getwindowname"),
                  lambda value: "Rectangle " in value and " dark" in value)
         wait_for(lambda: read("python3", "-I", "-c", PIXELS), lambda value: value == "fullscreen")
         send(f"navigate {home}/two")
         wait_for(state, lambda value: value == f"10 {home}/two")
         send("back")
-        wait_for(state, lambda value: value == f"11 {home}/one")
+        wait_for(state, lambda value: value == f"11 {home}/slow")
         send("forward")
         wait_for(state, lambda value: value == f"10 {home}/two")
         previous = read("cat", "/tmp/brave-smoke-requests").splitlines().count("/two")
