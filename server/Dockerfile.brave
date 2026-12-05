@@ -7,11 +7,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends brave-browser tigervnc-standalone-server openbox socat fonts-dejavu pulseaudio pulseaudio-utils python3 xclip xdotool \
     && ln -s /usr/bin/Xtigervnc /usr/local/bin/Xvnc \
     && groupadd -g 10001 rectangle && useradd -M -u 10001 -g rectangle rectangle \
-    && mkdir -p /profile/data && touch /profile/data/.rectangle \
+    && install -d -m 0755 /opt/rectangle /etc/brave/policies/managed /profile/data \
+    && touch /profile/data/.rectangle \
     && chown -R 10001:10001 /profile/data && rm -rf /var/lib/apt/lists/*
 COPY --chmod=0444 brave-policies.json /etc/brave/policies/managed/rectangle.json
 COPY --chmod=0444 brave-browser.py navigation-stream.py clipboard-stream.py memory-stream.py demo.html /opt/rectangle/
-COPY --chmod=0555 entrypoint audio-stream /opt/rectangle/
+COPY --chmod=0555 entrypoint /opt/rectangle/entrypoint
+COPY --chmod=0555 audio-stream /opt/rectangle/audio-stream
 ENV HOME=/tmp/home DISPLAY=:99 RECTANGLE_BROWSER=brave
 USER 10001:10001
 ENTRYPOINT ["/opt/rectangle/entrypoint"]
