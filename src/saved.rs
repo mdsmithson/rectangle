@@ -1,4 +1,4 @@
-use crate::{ports::Ports, session::ssh_command};
+use crate::{ports::Ports, session::ssh_command, settings::Browser};
 use std::{
     io::{self, Read, Write},
     path::Path,
@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct Entry {
+    pub browser: Browser,
     pub codex: bool,
     pub application: bool,
     pub id: String,
@@ -19,6 +20,7 @@ pub struct Entry {
 
 #[derive(Clone)]
 pub struct Parked {
+    pub browser: Browser,
     pub agent_image: Option<String>,
     pub codex: bool,
     pub application: bool,
@@ -49,6 +51,11 @@ pub fn parse_parked(output: &str) -> io::Result<Vec<Parked>> {
             let name = decode(name, 160)?;
             title(&name)?;
             Some(Parked {
+                browser: if layout.iter().skip(2).any(|item| *item == "brave") {
+                    Browser::Brave
+                } else {
+                    Browser::Firefox
+                },
                 agent_image: layout.iter().skip(2).find_map(|field| {
                     let id = field.strip_prefix("image:")?;
                     valid_id(id).then(|| id.to_owned())
@@ -72,6 +79,30 @@ pub fn parse_parked(output: &str) -> io::Result<Vec<Parked>> {
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+#[test]
+fn saved_and_parked_browsers_keep_their_engine() {
+    let id = "a".repeat(32);
+    let title = encode("Browser");
+    let page = "https://example.com/";
+    let encoded = encode(page);
+    let entries = parse(&format!(
+        "RECTSAVED2\n{id} {title} {encoded}\n{id} {title} brave:{encoded}\n{id} {title} brave:\n"
+    ))
+    .unwrap();
+    assert!(entries[0].browser == Browser::Firefox);
+    assert!(entries[1].browser == Browser::Brave);
+    assert_eq!(entries[1].startup_page, page);
+    assert!(entries[2].browser == Browser::Brave);
+    assert!(entries[2].startup_page.is_empty());
+    let parked = parse_parked(&format!(
+        "RECTPARK1\n{id} {title} {id} 0 - - brave always-on\n{id} {title} {id} 0\n"
+    ))
+    .unwrap();
+    assert!(parked[0].browser == Browser::Brave && parked[0].always_on);
+    assert!(parked[1].browser == Browser::Firefox);
 }
 
 #[cfg(test)]
@@ -214,12 +245,17 @@ pub fn parse(output: &str) -> io::Result<Vec<Entry>> {
             } else {
                 None
             };
+            let (browser, startup_page) = match page.strip_prefix("brave:") {
+                Some(encoded) => (Browser::Brave, decode(encoded, 4096).unwrap_or_default()),
+                None => (Browser::Firefox, decode(page, 4096).unwrap_or_default()),
+            };
             Some(Entry {
+                browser,
                 codex: page.starts_with("agent:codex:"),
                 application: page.starts_with("agent:application:"),
                 id: id.to_owned(),
                 title: name,
-                startup_page: decode(page, 4096).unwrap_or_default(),
+                startup_page,
                 agent_ports,
                 file_manager,
             })

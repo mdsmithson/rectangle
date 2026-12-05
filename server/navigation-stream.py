@@ -1,4 +1,4 @@
-"""Bridge the restricted SSH channel to the packaged Firefox AutoConfig."""
+"""Bridge the restricted SSH channel to the packaged browser controller."""
 import json
 import os
 from pathlib import Path
@@ -47,7 +47,7 @@ while True:
                 break
             time.sleep(0.05)
         else:
-            sys.exit("Firefox is not responding to browser controls")
+            sys.exit("The browser is not responding to browser controls")
         temporary = ROOT / f"command-{os.getpid()}"
         temporary.write_text(json.dumps(request))
         temporary.replace(ROOT / "command")

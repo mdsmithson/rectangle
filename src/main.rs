@@ -75,7 +75,7 @@ struct Rectangle {
     error: Option<String>,
     home: bool,
     startup_page: String,
-    website_theme: settings::WebsiteTheme,
+    browser: settings::BrowserSettings,
     open_tabs_detached: bool,
     settings_edit: Option<SettingsEdit>,
     entries: Vec<saved::Entry>,
@@ -115,7 +115,7 @@ struct SettingsEdit {
     secondary: String,
     secondary_key: String,
     startup_page: String,
-    website_theme: settings::WebsiteTheme,
+    browser: settings::BrowserSettings,
     open_tabs_detached: bool,
     section: SettingsSection,
     error: Option<String>,
@@ -125,6 +125,7 @@ struct SettingsEdit {
 enum SettingsSection {
     Updates,
     Startup,
+    Browser,
     Connections,
     Proton,
 }
@@ -422,6 +423,7 @@ struct NewTab {
 
 #[derive(Default)]
 struct Tab {
+    browser: settings::Browser,
     editor_file: Option<(String, String)>,
     preferences: preferences::State,
     navigation: Option<navigation::Navigation>,
@@ -510,11 +512,11 @@ fn main() -> eframe::Result {
             error.or_else(|| Some(format!("Could not load the startup page: {err}"))),
         ),
     };
-    let (website_theme, error) = match settings::load_website_theme() {
-        Ok(theme) => (theme, error),
+    let (browser, error) = match settings::load_browser() {
+        Ok(browser) => (browser, error),
         Err(err) => (
-            settings::WebsiteTheme::Default,
-            error.or_else(|| Some(format!("Could not load the website theme: {err}"))),
+            settings::BrowserSettings::default(),
+            error.or_else(|| Some(format!("Could not load the browser settings: {err}"))),
         ),
     };
     let (open_tabs_detached, error) = match settings::load_open_tabs_detached() {
@@ -567,7 +569,7 @@ fn main() -> eframe::Result {
                 host,
                 identity,
                 startup_page,
-                website_theme,
+                browser,
                 open_tabs_detached,
                 agent_images,
                 secondary,
@@ -691,7 +693,15 @@ impl Tab {
         };
         if let Some(error) = error {
             self.close();
-            self.error = Some(error);
+            self.error = Some(
+                if self.browser == settings::Browser::Brave
+                    && error.contains("Invalid Rectangle display resolution.")
+                {
+                    format!("Update this host in Settings → Updates to use Brave.\n{error}")
+                } else {
+                    error
+                },
+            );
             return;
         }
         if let Some(frame) = frame {
@@ -1349,6 +1359,7 @@ impl Rectangle {
                     backend,
                     connection,
                     title: entry.title,
+                    browser: entry.browser,
                     launch_page,
                     volume,
                     profile: entry.profile,
@@ -1524,9 +1535,12 @@ impl Rectangle {
             tab.profile.as_deref(),
             page,
             if tab.agent_ports.is_some() {
-                settings::WebsiteTheme::Default
+                settings::BrowserSettings::default()
             } else {
-                self.website_theme
+                settings::BrowserSettings {
+                    engine: tab.browser,
+                    ..self.browser
+                }
             },
             move || repaint.request_repaint(),
         ));
@@ -1688,17 +1702,23 @@ impl Rectangle {
                 self.startup_page.clone()
             })
         });
+        let browser = if agent_ports.is_some() {
+            settings::BrowserSettings::default()
+        } else {
+            settings::BrowserSettings {
+                engine: entry
+                    .as_ref()
+                    .map_or(self.browser.engine, |entry| entry.browser),
+                ..self.browser
+            }
+        };
         match Session::start_profile(
             connection.host.trim(),
             connection.key.as_deref(),
             size,
             entry.as_ref().map(|entry| entry.id.as_str()),
             &start,
-            if agent_ports.is_some() {
-                settings::WebsiteTheme::Default
-            } else {
-                self.website_theme
-            },
+            browser,
             move || repaint.request_repaint(),
         ) {
             Ok(session) => {
@@ -1714,6 +1734,7 @@ impl Rectangle {
                     id: self.next_id,
                     title,
                     volume,
+                    browser: browser.engine,
                     backend,
                     agent_ports,
                     codex,
@@ -1992,7 +2013,7 @@ impl Rectangle {
             secondary: self.secondary.host.clone(),
             secondary_key: path(&self.secondary.key),
             startup_page: self.startup_page.clone(),
-            website_theme: self.website_theme,
+            browser: self.browser,
             open_tabs_detached: self.open_tabs_detached,
             section: if self.host.is_empty() && self.secondary.host.is_empty() {
                 SettingsSection::Connections
@@ -2806,7 +2827,7 @@ impl Rectangle {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         if let Some(mut draft) = self.settings_edit.take() {
-            use SettingsSection::{Connections, Proton, Startup, Updates};
+            use SettingsSection::{Browser, Connections, Proton, Startup, Updates};
             let update_hosts: Vec<_> = [Backend::Primary, Backend::Secondary]
                 .into_iter()
                 .map(|backend| self.connection(backend))
@@ -2830,9 +2851,10 @@ impl Rectangle {
                 });
                 egui::Frame::new().inner_margin(12).show(ui, |ui| {
                     let width = ui.available_width();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (section, label) in [
                             (Startup, "Startup"),
+                            (Browser, "Browser"),
                             (Connections, "Connections"),
                             (Proton, "Proton VPN"),
                             (Updates, "Updates"),
@@ -2849,6 +2871,14 @@ impl Rectangle {
                         .show(ui, |ui| match draft.section {
                             Startup => {
                                 ui.checkbox(&mut draft.open_tabs_detached, "Opening tabs always begins detached");
+                            }
+                            Browser => {
+                                ui.heading("Default browser container");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut draft.browser.engine, settings::Browser::Firefox, "Firefox + uBlock Origin");
+                                    ui.selectable_value(&mut draft.browser.engine, settings::Browser::Brave, "Brave + Shields");
+                                });
+                                ui.label(RichText::new("Applies to new Browser tabs. Saved tabs reopen in their original browser.").color(MUTED));
                                 ui.add_space(12.0);
                                 ui.heading("Startup page");
                                 ui.label(RichText::new("Opens when a new session starts.").color(MUTED));
@@ -2862,9 +2892,9 @@ impl Rectangle {
                                 ui.heading("Website theme");
                                 ui.horizontal(|ui| {
                                     use settings::WebsiteTheme::{Dark, Default, Light};
-                                    ui.selectable_value(&mut draft.website_theme, Default, "Firefox default");
-                                    ui.selectable_value(&mut draft.website_theme, Light, "Light");
-                                    ui.selectable_value(&mut draft.website_theme, Dark, "Dark");
+                                    ui.selectable_value(&mut draft.browser.theme, Default, "Browser default");
+                                    ui.selectable_value(&mut draft.browser.theme, Light, "Light");
+                                    ui.selectable_value(&mut draft.browser.theme, Dark, "Dark");
                                 });
                                 ui.label(RichText::new("Applies when a Browser container starts. Save and reopen running sessions to apply it.").color(MUTED));
                                 ui.label(RichText::new("Light and Dark require a Rectangle 0.1.4 or newer server.").color(MUTED));
@@ -2922,7 +2952,7 @@ impl Rectangle {
                 let secondary_changed =
                     secondary != self.secondary.host || secondary_key != self.secondary.key;
                 let result = settings::startup_page(&draft.startup_page)
-                    .inspect_err(|_| draft.section = Startup)
+                    .inspect_err(|_| draft.section = Browser)
                     .and_then(|page| {
                         if self.tabs.iter().any(|tab| match tab.backend {
                             Backend::Primary => primary_changed,
@@ -2939,7 +2969,7 @@ impl Rectangle {
                             secondary,
                             draft.secondary_key.trim(),
                             &page,
-                            draft.website_theme,
+                            draft.browser,
                             draft.open_tabs_detached,
                         )?;
                         Ok(page)
@@ -2947,7 +2977,7 @@ impl Rectangle {
                 match result {
                     Ok(page) => {
                         self.startup_page = page;
-                        self.website_theme = draft.website_theme;
+                        self.browser = draft.browser;
                         self.open_tabs_detached = draft.open_tabs_detached;
                         if primary_changed {
                             self.proton = proton::Proton::default();
@@ -5850,6 +5880,7 @@ mod tests {
                     .into_iter()
                     .enumerate()
                     .map(|(i, title)| saved::Entry {
+                        browser: settings::Browser::Firefox,
                         codex: false,
                         application: false,
                         id: format!("{i:032x}"),

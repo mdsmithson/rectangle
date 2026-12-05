@@ -1,0 +1,16 @@
+{
+  "BackgroundModeEnabled": false,
+  "BraveP3AEnabled": false,
+  "BraveRewardsDisabled": true,
+  "BraveStatsPingEnabled": false,
+  "BraveWalletDisabled": true,
+  "DefaultBrowserSettingEnabled": false,
+  "DefaultSearchProviderEnabled": true,
+  "DefaultSearchProviderName": "DuckDuckGo",
+  "DefaultSearchProviderSearchURL": "https://duckduckgo.com/?q={searchTerms}",
+  "DnsOverHttpsMode": "off",
+  "MetricsReportingEnabled": false,
+  "QuicAllowed": false,
+  "TorDisabled": true,
+  "WebRtcIPHandling": "disable_non_proxied_udp"
+}

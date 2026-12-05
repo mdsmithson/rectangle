@@ -6,8 +6,8 @@ command_prefix='exec ~/.local/bin/rectangle-session'
 # A restricted SSH key always runs this launcher. Treat its original command as data.
 case ${SSH_ORIGINAL_COMMAND:-} in
     ''|"$command_prefix")
-        [ "$#" -le 5 ] || bad_resolution
-        requested=${1:-1024x640}${2:+" $2"}${3:+" $3"}${4:+" $4"}${5:+" $5"}
+        [ "$#" -le 6 ] || bad_resolution
+        requested=${1:-1024x640}${2:+" $2"}${3:+" $3"}${4:+" $4"}${5:+" $5"}${6:+" $6"}
         ;;
     "$command_prefix "*) requested=${SSH_ORIGINAL_COMMAND#"$command_prefix "} ;;
     *) bad_resolution ;;
@@ -38,6 +38,7 @@ config="$HOME/.config/rectangle"
 assets=${RECTANGLE_RELEASE_DIR:-$config}
 proton_helper="$HOME/.local/bin/rectangle-proton"
 rectangle_browser_image=rectangle-browser:demo
+rectangle_brave_image=
 rectangle_agent_image=rectangle-agent:demo
 rectangle_codex_image=rectangle-codex:demo
 rectangle_application_image=
@@ -114,6 +115,26 @@ load_runtime() {
     profile_id=$(docker inspect -f '{{index .Config.Labels "rectangle.profile"}}' "$name" 2>/dev/null || :)
     if ! valid_token "$profile_id"; then profile_id=$keep; fi
     valid_token "$profile_id" || return 1
+}
+close_browser() {
+    docker exec "$1" sh -ec '
+        pid=$(cat /tmp/rectangle-browser-pid)
+        alive() { [ -r "/proc/$pid/stat" ] && ! grep -qE "^[0-9]+ \(.*\) Z " "/proc/$pid/stat"; }
+        if alive; then
+            if [ -f /tmp/rectangle-brave ]; then
+                touch /tmp/rectangle-navigation/shutdown
+            else
+                window=$(xdotool search --onlyvisible --class firefox | tail -n 1)
+                [ -n "$window" ]
+                xdotool windowactivate --sync "$window" key --clearmodifiers alt+F4
+            fi
+            i=0
+            while alive; do
+                i=$((i + 1)); [ "$i" -lt 80 ] || exit 1
+                sleep 0.1
+            done
+        fi
+    '
 }
 attach_browser() {
     if [ -n "${reservation:-}" ] && [ -f "$assets/session_attachment.py" ]; then
@@ -203,7 +224,8 @@ case $requested in
                 agent_ports=$(docker inspect -f '{{index .Config.Labels "rectangle.agent-port"}}' "rectangle-tab-$id" 2>/dev/null || :)
             fi
             case $layout in left|right|tl|tr|bl|br) ;; *) layout=- ;; esac
-            if [ "$layout" != - ] || [ -n "$agent_ports$always_on" ]; then printf ' %s' "$layout"; fi
+            browser=$(docker inspect -f '{{index .Config.Labels "rectangle.browser"}}' "rectangle-tab-$id" 2>/dev/null || :)
+            if [ "$layout" != - ] || [ -n "$agent_ports$always_on" ] || [ "$browser" = brave ]; then printf ' %s' "$layout"; fi
             if [ -n "$agent_ports" ]; then
                 [ "$agent_ports" != - ] || agent_ports=none
                 printf ' %s' "$agent_ports"
@@ -213,10 +235,9 @@ case $requested in
                     *) if valid_token "$flavor"; then printf ' image:%s' "$flavor"; fi ;;
                 esac
             fi
-            if [ -n "$always_on" ]; then
-                [ -n "$agent_ports" ] || printf ' -'
-                printf ' %s' "$always_on"
-            fi
+            if [ -z "$agent_ports" ] && { [ -n "$always_on" ] || [ "$browser" = brave ]; }; then printf ' -'; fi
+            if [ -n "$always_on" ]; then printf ' %s' "$always_on"; fi
+            if [ "$browser" = brave ]; then printf ' brave'; fi
             if [ -n "$agent_ports" ] && [ "$(docker inspect -f '{{index .Config.Labels "rectangle.agent-view"}}' "rectangle-tab-$id")" = files ]; then
                 printf ' files'
             fi
@@ -305,11 +326,7 @@ case $requested in
             exec 9>"$config/profile-$profile_id.lock"
             flock -n 9 || { echo 'The tab is still disconnecting. Try again in a moment.' >&2; exit 1; }
             if [ -f "$saved/$profile_id" ] && [ "$(docker inspect -f '{{index .Config.Labels "rectangle.role"}}' "$name" 2>/dev/null || :)" = browser ]; then
-                docker exec "$name" sh -c 'window=$(xdotool search --onlyvisible --class firefox | tail -n 1); [ -z "$window" ] || xdotool windowactivate --sync "$window" key --clearmodifiers alt+F4' >/dev/null 2>&1 || :
-                for attempt in 1 2 3 4 5 6 7 8 9 10; do
-                    docker inspect "$name" >/dev/null 2>&1 || break
-                    sleep .2
-                done
+                close_browser "$name" >/dev/null 2>&1 || :
             fi
             release_browser
             printf 'OK\n'
@@ -441,7 +458,10 @@ EOF
         metadata_lock
         [ -f "$saved/$id" ] || { echo 'This saved session no longer exists.' >&2; exit 1; }
         IFS=' ' read -r title previous < "$saved/$id"
-        case $previous in agent:*) echo 'Agent sessions have no startup page.' >&2; exit 1 ;; esac
+        case $previous in
+            agent:*) echo 'Agent sessions have no startup page.' >&2; exit 1 ;;
+            brave:*) page="brave:$page" ;;
+        esac
         printf '%s%s\n' "$title" "${page:+ $page}" > "$saved/.$id"
         mv -f -- "$saved/.$id" "$saved/$id"
         printf 'OK\n'
@@ -505,21 +525,12 @@ EOF
                     remember_agent_memory "$id" "$mib"
                 fi
             else
-            docker exec "$container" sh -ec '
-                pid=$(cat /tmp/rectangle-browser-pid)
-                alive() { [ -r "/proc/$pid/stat" ] && ! grep -qE "^[0-9]+ \(.*\) Z " "/proc/$pid/stat"; }
-                if alive; then
-                    window=$(xdotool search --onlyvisible --class firefox | tail -n 1)
-                    [ -n "$window" ]
-                    xdotool windowactivate --sync "$window" key --clearmodifiers alt+F4
-                    i=0
-                    while alive; do
-                        i=$((i + 1)); [ "$i" -lt 80 ] || exit 1
-                        sleep 0.1
-                    done
+                close_browser "$container" || { echo 'The browser did not finish closing; the session was not saved.' >&2; exit 1; }
+                if [ -f "$saved/$id" ]; then IFS=' ' read -r previous page < "$saved/$id"; fi
+                page=${page#brave:}
+                if [ "$(docker inspect -f '{{index .Config.Labels "rectangle.browser"}}' "$container")" = brave ]; then
+                    page="brave:$page"
                 fi
-            ' || { echo 'Firefox did not finish closing; the session was not saved.' >&2; exit 1; }
-            if [ -f "$saved/$id" ]; then IFS=' ' read -r previous page < "$saved/$id"; fi
             fi
             printf '%s%s\n' "$title" "${page:+ $page}" > "$saved/.$id"
             mv -f -- "$saved/.$id" "$saved/$id"
@@ -840,6 +851,7 @@ token=
 saved_id=
 startup_page=
 website_theme=
+browser_engine=firefox
 search_terms=
 image_id=
 agent_ports=-
@@ -871,6 +883,12 @@ case $requested in
         token=${fields%% *}
         if [ "$fields" != "$token" ]; then
             options=${fields#* }
+            case $options in
+                browser:brave|browser:brave\ *)
+                    browser_engine=brave
+                    if [ "$options" = browser:brave ]; then options=; else options=${options#* }; fi ;;
+                browser:*) bad_resolution ;;
+            esac
             case $options in
                 theme:*)
                     theme_option=${options%% *}
@@ -977,6 +995,10 @@ if [ -n "$profile_id" ]; then
             { echo 'This saved session is missing.' >&2; exit 1; }
         IFS=' ' read -r title page < "$saved/$saved_id"
         case $page in
+            brave:*) browser_engine=brave; page=${page#brave:} ;;
+            *) browser_engine=firefox ;;
+        esac
+        case $page in
         agent:*)
             parse_agent "$page"
             if [ -f "$agent_memory/$saved_id" ]; then
@@ -995,6 +1017,13 @@ if [ -n "$profile_id" ]; then
         docker volume create --label rectangle.role=profile "rectangle-profile-$profile_id" >/dev/null
     fi
     volume="rectangle-profile-$profile_id"
+fi
+if [ -n "$image_id" ]; then
+    [ "$browser_engine" = firefox ] || bad_resolution
+elif [ "$browser_engine" = brave ]; then
+    [ -n "$rectangle_brave_image" ] ||
+        { echo 'Brave is unavailable on this host. Update the Rectangle server on x86-64 or ARM64.' >&2; exit 1; }
+    image=$rectangle_brave_image
 fi
 set --
 network=unconfigured
@@ -1108,6 +1137,8 @@ if [ -n "$image_id" ]; then
         --tmpfs /run/freebuff-tmp:rw,nosuid,nodev,exec,size=128m,mode=0700,uid=10001,gid=10001 \
         --env TMPDIR=/run/freebuff-tmp \
         --user 10001:10001 --entrypoint /opt/rectangle/agent-entrypoint
+else
+    set -- "$@" --label "rectangle.browser=$browser_engine"
 fi
 if ! launch=$(docker run --rm --detach --init --pull=never --name "$name" --label rectangle.demo=true \
     --label "rectangle.role=$role" --label "rectangle.tab=$name" \

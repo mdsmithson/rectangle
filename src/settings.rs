@@ -86,7 +86,39 @@ impl WebsiteTheme {
     }
 }
 
-pub fn load_website_theme() -> io::Result<WebsiteTheme> {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Browser {
+    #[default]
+    Firefox,
+    Brave,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct BrowserSettings {
+    pub engine: Browser,
+    pub theme: WebsiteTheme,
+}
+
+pub fn load_browser() -> io::Result<BrowserSettings> {
+    let engine = match fs::read_to_string(path()?.with_file_name("browser.txt")) {
+        Ok(value) if value.trim() == "brave" => Browser::Brave,
+        Ok(value) if value.trim() == "firefox" => Browser::Firefox,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unknown default browser",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Browser::Firefox,
+        Err(err) => return Err(err),
+    };
+    Ok(BrowserSettings {
+        engine,
+        theme: load_website_theme()?,
+    })
+}
+
+fn load_website_theme() -> io::Result<WebsiteTheme> {
     match fs::read_to_string(path()?.with_file_name("website-theme.txt")) {
         Ok(value) => match value.trim() {
             "default" => Ok(WebsiteTheme::Default),
@@ -215,7 +247,7 @@ pub fn save(
     secondary: &str,
     secondary_key: &str,
     page: &str,
-    theme: WebsiteTheme,
+    browser: BrowserSettings,
     open_tabs_detached: bool,
 ) -> io::Result<()> {
     let dest = path()?;
@@ -233,7 +265,17 @@ pub fn save(
     )?;
     save_optional(&dest.with_file_name("oracle.txt"), "", "")?;
     write(&dest.with_file_name("startup-page.txt"), page)?;
-    write(&dest.with_file_name("website-theme.txt"), theme.as_str())?;
+    write(
+        &dest.with_file_name("website-theme.txt"),
+        browser.theme.as_str(),
+    )?;
+    write(
+        &dest.with_file_name("browser.txt"),
+        match browser.engine {
+            Browser::Firefox => "firefox",
+            Browser::Brave => "brave",
+        },
+    )?;
     write(
         &dest.with_file_name("open-tabs-detached.txt"),
         if open_tabs_detached { "true" } else { "false" },

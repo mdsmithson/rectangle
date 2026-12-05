@@ -27,3 +27,6 @@
 !application-entrypoint
 !application-wine.desktop
 !application-mimeapps.list
+!Dockerfile.brave
+!brave-browser.py
+!brave-policies.json

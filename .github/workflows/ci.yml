@@ -55,3 +55,11 @@ jobs:
       - run: |
           docker build -f server/Dockerfile.application -t rectangle-application:smoke server
           python3 scripts/smoke-application.py
+  brave-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker build -f server/Dockerfile.brave -t rectangle-brave:smoke server
+          python3 scripts/smoke-brave.py
