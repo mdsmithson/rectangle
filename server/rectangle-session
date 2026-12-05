@@ -137,13 +137,22 @@ close_browser() {
     '
 }
 attach_browser() {
+    status=0
     if [ -n "${reservation:-}" ] && [ -f "$assets/session_attachment.py" ]; then
         python3 -I "$assets/session_attachment.py" main "$reservation" \
-            docker exec -i "$name" socat -t 1 STDIO TCP4:127.0.0.1:5900,retry=20,interval=1 9>&-
+            docker exec -i "$name" socat -t 1 STDIO TCP4:127.0.0.1:5900,retry=20,interval=1 9>&- || status=$?
     else
-        docker exec -i "$name" socat -t 1 STDIO TCP4:127.0.0.1:5900,retry=20,interval=1
+        docker exec -i "$name" socat -t 1 STDIO TCP4:127.0.0.1:5900,retry=20,interval=1 || status=$?
     fi
+    if [ "${browser_engine:-}" = brave ] ||
+        [ "$(docker inspect -f '{{index .Config.Labels "rectangle.browser"}}' "$name" 2>/dev/null || :)" = brave ]; then
+        if reason=$(docker exec "$name" head -c 500 /tmp/rectangle-navigation/failure </dev/null 2>/dev/null); then
+            printf '%s\n' "$reason" >&2
+        fi
+    fi
+    return "$status"
 }
+
 attach_linked() {
     if [ -f "$assets/session_attachment.py" ]; then
         exec python3 -I "$assets/session_attachment.py" linked "$sessions/$token" "$@"

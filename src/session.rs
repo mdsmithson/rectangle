@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const DISPLAY_CLOSED: &str = "The remote display connection closed.";
+
 #[derive(Default)]
 pub struct View {
     pub layout: Option<(u32, u32)>,
@@ -407,6 +409,11 @@ impl Session {
                     .chars()
                     .filter(|c| !c.is_control() || *c == '\n')
                     .collect();
+                let error = if error.kind() == io::ErrorKind::UnexpectedEof {
+                    DISPLAY_CLOSED.to_owned()
+                } else {
+                    error.to_string()
+                };
                 let mut state = display.lock().unwrap();
                 state.frame = None;
                 state.error = Some(
@@ -416,7 +423,7 @@ impl Session {
                     {
                         "Another computer opened this tab.".into()
                     } else if detail.trim().is_empty() {
-                        error.to_string()
+                        error
                     } else {
                         format!("{error}\n{}", detail.trim())
                     },

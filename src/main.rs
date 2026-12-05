@@ -611,6 +611,11 @@ fn startup_artwork_timing() {
 
 impl Tab {
     fn stop_for_idle(&mut self) {
+        self.remember_browser_url();
+        self.stop_for_restart(IDLE_MESSAGE);
+    }
+
+    fn remember_browser_url(&mut self) {
         if self.profile.is_none()
             && let Some(page) = self
                 .navigation
@@ -621,7 +626,6 @@ impl Tab {
         {
             self.launch_page = Some(session::StartPage::Url(url));
         }
-        self.stop_for_restart(IDLE_MESSAGE);
     }
 
     fn stop_for_restart(&mut self, message: &'static str) {
@@ -691,17 +695,21 @@ impl Tab {
             let mut view = session.view.lock().unwrap();
             (view.frame.take(), view.error.take())
         };
-        if let Some(error) = error {
-            self.close();
-            self.error = Some(
-                if self.browser == settings::Browser::Brave
-                    && error.contains("Invalid Rectangle display resolution.")
-                {
-                    format!("Update this host in Settings → Updates to use Brave.\n{error}")
-                } else {
-                    error
-                },
-            );
+        if let Some(mut error) = error {
+            if self.browser == settings::Browser::Brave
+                && error.contains("Invalid Rectangle display resolution.")
+            {
+                self.close();
+                error = format!("Update this host in Settings → Updates to use Brave.\n{error}");
+            } else if self.browser == settings::Browser::Brave
+                && error.starts_with(session::DISPLAY_CLOSED)
+            {
+                self.remember_browser_url();
+                self.stop_for_restart("The Brave session ended. Restart this tab to reconnect.");
+            } else {
+                self.close();
+            }
+            self.error = Some(error);
             return;
         }
         if let Some(frame) = frame {

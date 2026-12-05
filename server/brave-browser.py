@@ -38,7 +38,7 @@ class BrowserPipe:
         self.sequence = 0
         self.buffer = bytearray()
 
-    def request(self, method, params=None, session=None):
+    def send(self, method, params=None, session=None):
         self.sequence += 1
         command = {"id": self.sequence, "method": method}
         if params is not None:
@@ -48,7 +48,11 @@ class BrowserPipe:
         pending = memoryview(json.dumps(command).encode() + b"\x00")
         while pending:
             pending = pending[os.write(self.write, pending):]
-        deadline = time.monotonic() + 5
+        return self.sequence
+
+    def request(self, method, params=None, session=None, *, timeout=5):
+        sequence = self.send(method, params, session)
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             end = self.buffer.find(0)
             if end == -1:
@@ -62,11 +66,12 @@ class BrowserPipe:
                 continue
             message = json.loads(self.buffer[:end])
             del self.buffer[:end + 1]
-            if message.get("id") == self.sequence:
+            # Navigation commands can reply after a later status request.
+            if message.get("id") == sequence:
                 if "error" in message:
                     raise ProtocolError(message["error"]["message"])
                 return message["result"]
-        raise ProtocolError("Brave did not answer its navigation controller.")
+        raise TimeoutError(f"Brave did not answer {method}.")
 
     def close(self, graceful):
         os.close(self.write)
@@ -112,10 +117,13 @@ class Navigation:
                 self.sessions[page] = session
         if len(pages) > 1:
             for page in pages:
-                result = self.browser.request("Runtime.evaluate", {
-                    "expression": "document.visibilityState === 'visible' && document.hasFocus()",
-                    "returnByValue": True,
-                }, self.sessions[page])
+                try:
+                    result = self.browser.request("Runtime.evaluate", {
+                        "expression": "document.visibilityState === 'visible' && document.hasFocus()",
+                        "returnByValue": True,
+                    }, self.sessions[page], timeout=0.35)
+                except TimeoutError:
+                    continue
                 if result["result"].get("value") is True:
                     self.active = page
                     break
@@ -144,14 +152,16 @@ class Navigation:
         command.unlink()
         request = json.loads(data)
         action = request.get("action")
+        # Chrome may wait for the site's response before acknowledging navigation.
+        # Keep servicing commands and display state while the browser loads the page.
         if action == "navigate" and web_address(request.get("url")):
-            self.browser.request("Page.navigate", {"url": request["url"]}, session)
+            self.browser.send("Page.navigate", {"url": request["url"]}, session)
         elif action == "reload":
-            self.browser.request("Page.reload", session=session)
+            self.browser.send("Page.reload", session=session)
         elif action in ("back", "forward"):
             position = index + (-1 if action == "back" else 1)
             if 0 <= position < len(entries):
-                self.browser.request("Page.navigateToHistoryEntry", {
+                self.browser.send("Page.navigateToHistoryEntry", {
                     "entryId": entries[position]["id"],
                 }, session)
 
@@ -219,9 +229,12 @@ def run():
                 if session:
                     if page:
                         if web_address(page):
-                            browser.request("Page.navigate", {"url": page}, session)
+                            browser.send("Page.navigate", {"url": page}, session)
                         page = ""
                     navigation.tick(session)
+            except TimeoutError:
+                # A slow or busy renderer can still recover without closing the display.
+                pass
             except ProtocolError as error:
                 # A user can close a target while its state is being read.
                 if not any(s in str(error).lower() for s in ("target", "session", "closed")):
@@ -236,4 +249,6 @@ if __name__ == "__main__":
     try:
         run()
     except (EOFError, OSError, ProtocolError, ValueError) as error:
-        raise SystemExit(f"Brave session ended: {error}") from None
+        reason = f"Brave session ended: {error}"
+        (NAVIGATION / "failure").write_text(reason[:400] + "\n")
+        raise SystemExit(reason) from None

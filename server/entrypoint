@@ -47,8 +47,14 @@ if [ "${RECTANGLE_BROWSER:-firefox}" = brave ]; then
     LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 python3 -I /opt/rectangle/brave-browser.py </dev/null >&2 &
     browser=$!
     printf '%s\n' "$browser" > /tmp/rectangle-browser-pid
-    wait "$browser"
-    exec sleep 60
+    if wait "$browser"; then
+        exec sleep 60
+    fi
+    # Keep the container briefly available for the SSH launcher to relay the reason.
+    [ -f /tmp/rectangle-navigation/failure ] ||
+        printf '%s\n' 'The Brave browser process stopped unexpectedly.' > /tmp/rectangle-navigation/failure
+    kill "$xvfb" 2>/dev/null || :
+    exec sleep 10
 fi
 cat > /tmp/profile/user.js <<'PREFS'
 user_pref("browser.aboutwelcome.enabled", false);
