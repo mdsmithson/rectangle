@@ -19,6 +19,10 @@ class ProtocolError(Exception):
     pass
 
 
+class CommandRejected(ProtocolError):
+    """A DevTools command returned an error over a working connection."""
+
+
 class BrowserPipe:
     def __init__(self, arguments):
         browser_read, self.write = os.pipe()
@@ -69,7 +73,7 @@ class BrowserPipe:
             # Navigation commands can reply after a later status request.
             if message.get("id") == sequence:
                 if "error" in message:
-                    raise ProtocolError(message["error"]["message"])
+                    raise CommandRejected(message["error"]["message"])
                 return message["result"]
         raise TimeoutError(f"Brave did not answer {method}.")
 
@@ -92,47 +96,73 @@ class Navigation:
         self.active = None
         self.previous = None
 
+    def detach(self, page):
+        if (session := self.sessions.pop(page, None)) is not None:
+            self.browser.send("Target.detachFromTarget", {"sessionId": session})
+
+    def attach(self, page):
+        try:
+            window = self.browser.request("Browser.getWindowForTarget", {"targetId": page})
+            if window["bounds"]["windowState"] != "fullscreen":
+                self.browser.request("Browser.setWindowBounds", {
+                    "windowId": window["windowId"], "bounds": {"windowState": "fullscreen"},
+                })
+            self.sessions[page] = self.browser.request("Target.attachToTarget", {
+                "targetId": page, "flatten": True,
+            })["sessionId"]
+        except CommandRejected:
+            # The page can disappear between listing it and attaching to it.
+            return
+        if self.theme:
+            try:
+                self.request_page(page, "Emulation.setEmulatedMedia", {
+                    "features": [{"name": "prefers-color-scheme", "value": self.theme}],
+                })
+            except TimeoutError:
+                self.detach(page)
+                raise
+
+    def request_page(self, page, method, params=None, *, timeout=5):
+        try:
+            return self.browser.request(method, params, self.sessions[page], timeout=timeout)
+        except CommandRejected:
+            # A navigation can temporarily detach a renderer while the page ID stays the same.
+            # Try a fresh attachment on the next poll and leave other pages connected.
+            self.detach(page)
+            return None
+
     def page(self):
         targets = self.browser.request("Target.getTargets")["targetInfos"]
         pages = [target["targetId"] for target in targets if target["type"] == "page"
                  and not target.get("subtype") and not target["url"].startswith("devtools://")]
         for stale in self.sessions.keys() - set(pages):
-            del self.sessions[stale]
-        if not pages:
-            return None
+            self.detach(stale)
         for page in pages:
             if page not in self.sessions:
-                window = self.browser.request("Browser.getWindowForTarget", {"targetId": page})
-                if window["bounds"]["windowState"] != "fullscreen":
-                    self.browser.request("Browser.setWindowBounds", {
-                        "windowId": window["windowId"], "bounds": {"windowState": "fullscreen"},
-                    })
-                session = self.browser.request("Target.attachToTarget", {
-                    "targetId": page, "flatten": True,
-                })["sessionId"]
-                if self.theme:
-                    self.browser.request("Emulation.setEmulatedMedia", {
-                        "features": [{"name": "prefers-color-scheme", "value": self.theme}],
-                    }, session)
-                self.sessions[page] = session
-        if len(pages) > 1:
+                self.attach(page)
+        if len(self.sessions) > 1:
             for page in pages:
+                if page not in self.sessions:
+                    continue
                 try:
-                    result = self.browser.request("Runtime.evaluate", {
+                    result = self.request_page(page, "Runtime.evaluate", {
                         "expression": "document.visibilityState === 'visible' && document.hasFocus()",
                         "returnByValue": True,
-                    }, self.sessions[page], timeout=0.35)
+                    }, timeout=0.35)
                 except TimeoutError:
                     continue
-                if result["result"].get("value") is True:
+                if result is not None and result["result"].get("value") is True:
                     self.active = page
                     break
         if self.active not in self.sessions:
-            self.active = pages[0]
-        return self.sessions[self.active]
+            self.active = next(iter(self.sessions), None)
+        return self.active
 
-    def tick(self, session):
-        state = self.browser.request("Page.getNavigationHistory", session=session)
+    def tick(self, page):
+        state = self.request_page(page, "Page.getNavigationHistory")
+        if state is None:
+            return
+        session = self.sessions[page]
         index = state["currentIndex"]
         entries = state["entries"]
         url = entries[index]["url"] if 0 <= index < len(entries) else ""
@@ -191,7 +221,6 @@ def initialize_profile():
             pass
 
 
-
 def run():
     theme = os.environ.get("RECTANGLE_WEBSITE_THEME", "")
     if theme not in ("", "light", "dark"):
@@ -225,21 +254,16 @@ def run():
                 graceful = True
                 break
             try:
-                session = navigation.page()
-                if session:
+                active = navigation.page()
+                if active is not None:
                     if page:
                         if web_address(page):
-                            browser.send("Page.navigate", {"url": page}, session)
+                            browser.send("Page.navigate", {"url": page}, navigation.sessions[active])
                         page = ""
-                    navigation.tick(session)
+                    navigation.tick(active)
             except TimeoutError:
                 # A slow or busy renderer can still recover without closing the display.
                 pass
-            except ProtocolError as error:
-                # A user can close a target while its state is being read.
-                if not any(s in str(error).lower() for s in ("target", "session", "closed")):
-                    raise
-                navigation.sessions.clear()
             time.sleep(0.12)
     finally:
         browser.close(graceful)
