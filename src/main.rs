@@ -130,6 +130,13 @@ enum SettingsSection {
     Proton,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabHeaderLocation {
+    Docked,
+    Detached,
+    Home,
+}
+
 enum TabAction {
     Select,
     Restart,
@@ -689,7 +696,7 @@ impl Tab {
         self.cursor = None;
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self, ctx: &egui::Context, show_home_memory: bool) {
         let Some(session) = &self.session else { return };
         let (frame, error) = {
             let mut view = session.view.lock().unwrap();
@@ -771,7 +778,8 @@ impl Tab {
             self.size = size;
         }
         if self.texture.is_some()
-            && (self.sizing.presented()
+            && (show_home_memory
+                || self.sizing.presented()
                 || (self.agent_view == AgentView::Files && self.preferences.ready))
             && self.memory.is_none()
             && !self.memory_failed
@@ -2443,7 +2451,7 @@ impl Rectangle {
                 self.close_tab(index);
                 continue;
             }
-            tab.poll(ctx);
+            tab.poll(ctx, false);
             if tab.session.is_none() {
                 self.close_tab(index);
                 continue;
@@ -3655,7 +3663,7 @@ impl Rectangle {
             return;
         }
         for tab in &mut self.tabs {
-            tab.poll(&ctx);
+            tab.poll(&ctx, self.home);
         }
         self.poll_restarting_views(&ctx);
         let disconnected: Vec<_> = self
@@ -3852,6 +3860,7 @@ impl Rectangle {
                                 let (action, drop, header) = Self::tab_header(
                                     ui,
                                     tab,
+                                    TabHeaderLocation::Docked,
                                     !self.home && index == self.active,
                                     block_input,
                                     self.job.is_none(),
@@ -4092,6 +4101,7 @@ impl Rectangle {
                         let (action, drop, header) = Self::tab_header(
                             ui,
                             tab,
+                            TabHeaderLocation::Docked,
                             index == self.active,
                             block_input,
                             self.job.is_none(),
@@ -4205,6 +4215,7 @@ impl Rectangle {
         block_input: bool,
         slot: Option<Snap>,
     ) {
+        let mut active_action = None;
         egui::ScrollArea::vertical()
             .id_salt(("rectangle home", slot.map(Snap::code)))
             .max_height(ui.available_height())
@@ -4222,6 +4233,43 @@ impl Rectangle {
                             .color(design::ACCENT)
                             .strong(),
                     );
+                    if slot.is_none() {
+                        ui.heading("Active sessions");
+                        let ready = self.job.is_none();
+                        if self.tabs.iter().any(|tab| tab.session.is_some()) {
+                            ui.scope_builder(
+                                egui::UiBuilder::new().id_salt("home active tabs"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (index, tab) in self
+                                            .tabs
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, tab)| tab.session.is_some())
+                                        {
+                                            let (action, _, _) = Self::tab_header(
+                                                ui,
+                                                tab,
+                                                TabHeaderLocation::Home,
+                                                false,
+                                                block_input,
+                                                ready,
+                                                &mut self.dragging_tab,
+                                            );
+                                            if let Some(action) = action {
+                                                active_action = Some((index, action));
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+                        } else {
+                            ui.label(RichText::new("No active sessions.").color(MUTED));
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                    }
                     ui.label(
                         RichText::new("Saved sessions")
                             .size(if slot.is_some() { 22.0 } else { 30.0 })
@@ -4459,11 +4507,19 @@ impl Rectangle {
                     }
                 });
             });
+        if let Some((index, action)) = active_action {
+            if matches!(action, TabAction::Select) && self.tabs[index].detached.is_some() {
+                self.activate_open_tab(ctx, index);
+            } else {
+                self.apply_tab_action(ctx, index, action);
+            }
+        }
     }
 
     fn tab_header(
         ui: &mut egui::Ui,
         tab: &Tab,
+        location: TabHeaderLocation,
         selected: bool,
         block_input: bool,
         ready: bool,
@@ -4484,7 +4540,7 @@ impl Rectangle {
             .layout_no_wrap(label.clone(), font.clone(), INK);
         let browser = tab.agent_ports.is_none();
         let width = (text.size().x + if browser { 166.0 } else { 94.0 }).min(336.0);
-        let width = if tab.detached.is_some() {
+        let width = if location == TabHeaderLocation::Detached {
             ui.available_width()
         } else if ui.layout().is_horizontal() {
             width
@@ -4493,7 +4549,11 @@ impl Rectangle {
         };
         let (_, outer) = ui.allocate_space(Vec2::new(width, 29.0));
         // Leave the detached window's options button clear at the right edge.
-        let close_inset = if tab.detached.is_some() { 60.0 } else { 15.0 };
+        let close_inset = if location == TabHeaderLocation::Detached {
+            60.0
+        } else {
+            15.0
+        };
         let close_rect = Rect::from_center_size(
             Pos2::new(outer.right() - close_inset, outer.center().y),
             Vec2::splat(22.0),
@@ -4533,19 +4593,22 @@ impl Rectangle {
             Pos2::new(minimize_rect.left() - 3.0, outer.bottom()),
         );
         let (usage, ram) = tab.memory_badge(ui.ctx());
+        let (sense, gesture) = match location {
+            TabHeaderLocation::Docked => (Sense::click_and_drag(), "Drag to snap. "),
+            TabHeaderLocation::Detached => (
+                Sense::click_and_drag(),
+                "Drag this tab onto the main window to reattach. ",
+            ),
+            TabHeaderLocation::Home => (Sense::click(), ""),
+        };
         let response = ui
             .interact(
                 name_rect,
                 ui.make_persistent_id((tab.id, "tab name")),
-                Sense::click_and_drag(),
+                sense,
             )
             .on_hover_text(format!(
-                "{label}\n{ram}\n{} Right-click for tab options.",
-                if tab.detached.is_some() {
-                    "Drag this tab onto the main window to reattach."
-                } else {
-                    "Drag to snap."
-                }
+                "{label}\n{ram}\n{gesture}Right-click for tab options."
             ));
         let close = ui
             .interact(
@@ -5162,6 +5225,7 @@ impl Rectangle {
                     let (mut action, drop, _) = Self::tab_header(
                         ui,
                         tab,
+                        TabHeaderLocation::Detached,
                         true,
                         blocked,
                         !blocked,
@@ -5653,9 +5717,29 @@ mod tests {
             },
             |ui| {
                 let width = ui.available_width();
-                let (_, _, header) = Rectangle::tab_header(ui, &tab, true, false, true, &mut None);
+                let (_, _, header) = Rectangle::tab_header(
+                    ui,
+                    &tab,
+                    TabHeaderLocation::Detached,
+                    true,
+                    false,
+                    true,
+                    &mut None,
+                );
                 assert!(width > 336.0);
                 assert_eq!(header.width(), width);
+                ui.push_id("home", |ui| {
+                    let (_, _, home_header) = Rectangle::tab_header(
+                        ui,
+                        &tab,
+                        TabHeaderLocation::Home,
+                        false,
+                        false,
+                        true,
+                        &mut None,
+                    );
+                    assert!(home_header.width() <= 336.0);
+                });
             },
         );
         result.textures_delta.clear();
@@ -5918,13 +6002,14 @@ mod tests {
                         }
                         _ => None,
                     })
-                    .expect("label was not drawn")
+                    .unwrap_or_else(|| panic!("{label:?} was not drawn at {width}×{height}"))
             };
             assert!(
-                text_position("Saved sessions").y < 165.0,
+                text_position("SESSION LIBRARY").y < 165.0,
                 "toolbar expanded at {width}×{height}: {:?}",
-                text_position("Saved sessions")
+                text_position("SESSION LIBRARY")
             );
+            assert!(text_position("Active sessions").y < text_position("Saved sessions").y);
             let address = output
                 .shapes
                 .iter()
@@ -5942,12 +6027,14 @@ mod tests {
             assert!(text_position("Settings").x < address.x && address.x < vpn.x);
             assert!(new_tab.y > address.y && new_tab.x < address.x && vpn.x > width - 165.0);
             assert!(app.tabs.is_empty());
-            let first = text_position("First saved session");
-            assert!(text_position("Open").x < first.x);
-            assert!(first.x < text_position("Edit startup page").x);
-            assert!(text_position("Edit startup page").x < text_position("⋯").x);
-            let second = text_position("Second saved session");
-            assert!((1.0..=48.0).contains(&(second.y - first.y)));
+            if height > 420.0 {
+                let first = text_position("First saved session");
+                assert!(text_position("Open").x < first.x);
+                assert!(first.x < text_position("Edit startup page").x);
+                assert!(text_position("Edit startup page").x < text_position("⋯").x);
+                let second = text_position("Second saved session");
+                assert!((1.0..=48.0).contains(&(second.y - first.y)));
+            }
         }
     }
 

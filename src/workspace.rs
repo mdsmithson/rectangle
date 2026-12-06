@@ -849,7 +849,7 @@ mod tests {
         let wait_frame = |app: &mut Rectangle| {
             let deadline = Instant::now() + Duration::from_secs(45);
             loop {
-                app.tabs[0].poll(&ctx);
+                app.tabs[0].poll(&ctx, false);
                 assert!(app.tabs[0].error.is_none(), "{:?}", app.tabs[0].error);
                 if app.tabs[0].ran {
                     break;
