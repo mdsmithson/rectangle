@@ -12,6 +12,17 @@ use std::{
 
 pub const DISPLAY_CLOSED: &str = "The remote display connection closed.";
 
+pub fn reconnect_unavailable(error: &str) -> bool {
+    error.lines().any(|line| {
+        matches!(
+            line,
+            "This session is no longer available."
+                | "This parked session is no longer available."
+                | "This parked container has stopped."
+        )
+    })
+}
+
 #[derive(Default)]
 pub struct View {
     pub layout: Option<(u32, u32)>,

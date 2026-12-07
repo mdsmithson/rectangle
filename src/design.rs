@@ -161,6 +161,7 @@ pub fn restart_tab(
     message: &str,
     error: Option<&str>,
     started: Option<std::time::Instant>,
+    reconnect: bool,
     enabled: bool,
 ) -> bool {
     let (pane, _) =
@@ -171,10 +172,11 @@ pub fn restart_tab(
             .max_rect(pane.shrink(8.0))
             .layout(egui::Layout::top_down(egui::Align::Center)),
         |ui| {
-            let heading = if started.is_some() {
-                "Restarting Tab…"
-            } else {
-                "Restart Tab"
+            let heading = match (reconnect, started.is_some()) {
+                (true, false) => "Reconnect Tab",
+                (true, true) => "Reconnecting Tab…",
+                (false, false) => "Restart Tab",
+                (false, true) => "Restarting Tab…",
             };
             let width = ui.available_width().clamp(0.0, 200.0);
             let side = (pane.height() - 110.0).clamp(24.0, 160.0).min(width);
