@@ -466,6 +466,7 @@ struct Tab {
     last_input: Option<Instant>,
     ran: bool,
     restart_message: Option<&'static str>,
+    reconnect_token: Option<String>,
     launch_page: Option<session::StartPage>,
     cursor: Option<Pos2>,
     buttons: u8,
@@ -619,6 +620,7 @@ fn startup_artwork_timing() {
 impl Tab {
     fn stop_for_idle(&mut self) {
         self.remember_browser_url();
+        self.reconnect_token = None;
         self.stop_for_restart(IDLE_MESSAGE);
     }
 
@@ -639,6 +641,26 @@ impl Tab {
         self.close();
         self.restart_message = Some(message);
         self.error = None;
+    }
+
+    fn fail_connection(&mut self, error: impl Into<String>) {
+        let error = error.into();
+        self.remember_browser_url();
+        if session::reconnect_unavailable(&error) {
+            self.reconnect_token = None;
+        } else if self.ran
+            && self.agent_owner.is_none()
+            && let Some(session) = &self.session
+        {
+            self.reconnect_token = Some(session.token.clone());
+        }
+        let message = if self.ran || self.reconnect_token.is_some() {
+            "Session disconnected."
+        } else {
+            "Session could not start."
+        };
+        self.stop_for_restart(message);
+        self.error = Some(error);
     }
 
     fn attach_restart(&mut self, session: std::io::Result<Session>) {
@@ -706,22 +728,15 @@ impl Tab {
             if self.browser == settings::Browser::Brave
                 && error.contains("Invalid Rectangle display resolution.")
             {
-                self.close();
                 error = format!("Update this host in Settings → Updates to use Brave.\n{error}");
-            } else if self.browser == settings::Browser::Brave
-                && error.starts_with(session::DISPLAY_CLOSED)
-            {
-                self.remember_browser_url();
-                self.stop_for_restart("The Brave session ended. Restart this tab to reconnect.");
-            } else {
-                self.close();
             }
-            self.error = Some(error);
+            self.fail_connection(error);
             return;
         }
         if let Some(frame) = frame {
             if !self.ran {
                 self.ran = true;
+                self.reconnect_token = None;
                 if self.restart_message.take().is_some() && self.video_mode {
                     session.send(rfb::encodings(true), false);
                 }
@@ -800,7 +815,7 @@ impl Tab {
                 .started
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(30))
             {
-                self.stop_for_restart(
+                self.fail_connection(
                     "The remote session did not send a display within 30 seconds.",
                 );
             } else {
@@ -1375,6 +1390,7 @@ impl Rectangle {
                     backend,
                     connection,
                     title: entry.title,
+                    reconnect_token: Some(entry.token.clone()),
                     browser: entry.browser,
                     launch_page,
                     volume,
@@ -1493,6 +1509,15 @@ impl Rectangle {
         }
     }
 
+    fn can_reconnect_tab(&self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return false;
+        }
+        let owner = self.agent_owner_index(index);
+        self.tabs[owner].reconnect_token.is_some()
+            || (owner != index && self.tabs[owner].session.is_some())
+    }
+
     fn restart_tab(&mut self, ctx: &egui::Context, index: usize) {
         let tab = &self.tabs[index];
         if self.job.is_some() || tab.restart_message.is_none() || tab.started.is_some() {
@@ -1513,6 +1538,18 @@ impl Rectangle {
                 }
             }
             let tab = &self.tabs[owner];
+            if let Some(token) = &tab.reconnect_token {
+                let repaint = ctx.clone();
+                let result = Session::takeover(
+                    tab.connection.host.trim(),
+                    tab.connection.key.as_deref(),
+                    token,
+                    move || repaint.request_repaint(),
+                );
+                self.tabs[owner].attach_restart(result);
+                ctx.request_repaint();
+                return;
+            }
             if let Some(profile) = &tab.profile
                 && tab.agent_ports.is_some()
             {
@@ -3675,8 +3712,7 @@ impl Rectangle {
         for tab in &mut self.tabs {
             if tab.session.is_some() && tab.agent_owner.is_some_and(|id| disconnected.contains(&id))
             {
-                tab.close();
-                tab.error = Some("The owning tab disconnected.".into());
+                tab.fail_connection("The owning tab disconnected.");
             }
         }
         if !self.quitting {
@@ -4089,6 +4125,7 @@ impl Rectangle {
         let sizing_ready = !waiting_for_selected;
         let mut edit_file = None;
         for (index, pane) in panes {
+            let reconnect = self.can_reconnect_tab(index);
             let Some(tab) = self.tabs.get_mut(index) else {
                 continue;
             };
@@ -4123,6 +4160,7 @@ impl Rectangle {
                             message,
                             tab.error.as_deref(),
                             tab.started,
+                            reconnect,
                             !block_input && self.job.is_none(),
                         ) {
                             pane_action = Some((index, TabAction::Restart));
@@ -5174,7 +5212,9 @@ impl Rectangle {
         let blocked = self.job.is_some() || self.dialog.is_some();
         let mut actions = Vec::new();
         let mut editors = Vec::new();
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
+        for index in 0..self.tabs.len() {
+            let reconnect = self.can_reconnect_tab(index);
+            let tab = &mut self.tabs[index];
             let Some(window) = &tab.detached else {
                 continue;
             };
@@ -5246,8 +5286,14 @@ impl Rectangle {
                     }
                 }
                 if let Some(message) = tab.restart_message {
-                    if design::restart_tab(ui, message, tab.error.as_deref(), tab.started, !blocked)
-                    {
+                    if design::restart_tab(
+                        ui,
+                        message,
+                        tab.error.as_deref(),
+                        tab.started,
+                        reconnect,
+                        !blocked,
+                    ) {
                         actions.push((index, TabAction::Restart));
                     }
                     return;
@@ -5494,8 +5540,7 @@ impl Rectangle {
                 && (!tab.input(ctx, rect, events)
                     || !tab.poll_clipboard(ctx, ui.input(|i| i.focused)))
             {
-                tab.close();
-                tab.error = Some("The remote input channel stopped responding.".into());
+                tab.fail_connection("The remote input channel stopped responding.");
             }
         } else if tab.session.is_some() {
             design::loading(
@@ -5503,16 +5548,6 @@ impl Rectangle {
                 &tab.title,
                 tab.started.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             );
-        } else if let Some(error) = &tab.error {
-            design::frame(design::SURFACE, 14, 15).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.heading(if tab.ran {
-                    "Session disconnected"
-                } else {
-                    "Session could not start"
-                });
-                ui.label(RichText::new(error).color(Color32::LIGHT_RED));
-            });
         }
     }
 }
@@ -5929,6 +5964,39 @@ mod tests {
         assert!(app.tabs[1].restart_message.is_none());
         assert!(app.tabs[2].restart_message.is_none());
         assert_eq!(app.tabs[3].restart_message, Some(IDLE_MESSAGE));
+    }
+
+    #[test]
+    fn connection_errors_keep_reconnect_available_until_the_session_is_gone() {
+        let token = "a".repeat(32);
+        let error =
+            "The remote display connection closed.\nclient_loop: send disconnect: Connection reset";
+        let mut app = Rectangle {
+            tabs: vec![
+                Tab {
+                    id: 7,
+                    reconnect_token: Some(token.clone()),
+                    ..Default::default()
+                },
+                Tab {
+                    id: 8,
+                    agent_owner: Some(7),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.tabs[0].fail_connection(error);
+        assert_eq!(app.tabs[0].restart_message, Some("Session disconnected."));
+        assert_eq!(app.tabs[0].error.as_deref(), Some(error));
+        assert_eq!(app.tabs[0].reconnect_token, Some(token));
+        assert!(app.can_reconnect_tab(0) && app.can_reconnect_tab(1));
+
+        let gone = "The remote display connection closed.\nThis session is no longer available.";
+        app.tabs[0].fail_connection(gone);
+        assert!(!app.can_reconnect_tab(0) && !app.can_reconnect_tab(1));
+        assert!(app.tabs[0].restart_message.is_some());
+        assert_eq!(app.tabs[0].error.as_deref(), Some(gone));
     }
 
     #[test]

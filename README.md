@@ -132,6 +132,8 @@ Starting with **0.1.32**, parked desktops wait for saved display preferences and
 
 Starting with **0.1.27**, Rectangle remembers this computer's tab order, selected tab (or Home), linked Agent views, and tile arrangement in `%LOCALAPPDATA%\Rectangle\workspace.ron`. Closing the window captures that workspace before parking its tabs. Reopening restores available parked tabs or reopens their saved profiles, using the local tile arrangement. Tabs on an unavailable server remain remembered for a later launch. An explicit tab selection takes precedence over late startup replies.
 
+If a tab loses its connection, Rectangle shows the error and offers **Reconnect Tab** to rejoin its existing session. If the host reports the session is gone, **Restart Tab** opens it again in the same tab or window.
+
 When a tab stops after 30 minutes of inactivity, click **Restart Tab** or the Rectangle logo inside the tab to restart it in place. Saved sessions reload their saved profiles. An unsaved session starts a fresh container.
 
 **Home → Active sessions** shows connected tabs across both hosts, including detached windows. The tab bars share the memory display and right-click options with the workspace. Click a tab to open it or bring its detached window forward.
