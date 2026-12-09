@@ -366,7 +366,7 @@ def prepare(profile, image):
     print("RECTSMBPREP1")
 
 
-def agent_mounts(profile):
+def agent_volumes(profile):
     if not ID.fullmatch(profile):
         raise ValueError("Invalid Agent profile.")
     for item in load("shares.json", []):
@@ -377,7 +377,12 @@ def agent_mounts(profile):
         label = docker("volume", "inspect", "-f", '{{index .Labels "rectangle.profile"}}', volume)
         if label != profile:
             raise ValueError("The Agent's dedicated media volume is missing or does not match.")
-        print(mount("type=volume", f"source={volume}", f"target={item['folder']}", "volume-nocopy"))
+        yield item["folder"], volume
+
+
+def agent_mounts(profile):
+    for path, volume in agent_volumes(profile):
+        print(mount("type=volume", f"source={volume}", f"target={path}", "volume-nocopy"))
 
 
 def protect(profile, *encoded):
