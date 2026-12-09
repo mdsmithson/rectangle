@@ -443,6 +443,19 @@ EOF
         [ -f "$assets/clone-tab.py" ] || { echo 'Update this server to clone tabs.' >&2; exit 1; }
         park_lock
         exec python3 -I "$assets/clone-tab.py" "$token" "$title" "$rectangle_agent_image" "$page" ;;
+    'clone-saved '*|'rename-saved '*)
+        operation=${requested%% *}; fields=${requested#* }
+        IFS=' ' read -r id title extra <<EOF
+$fields
+EOF
+        valid_token "$id" && [ -n "$title" ] && [ -z "$extra" ] ||
+            { echo 'Invalid saved session or name.' >&2; exit 1; }
+        [ -f "$assets/clone-tab.py" ] || { echo 'Update this server to edit saved sessions.' >&2; exit 1; }
+        if [ "$operation" = clone-saved ]; then
+            park_lock
+            exec python3 -I "$assets/clone-tab.py" "$operation" "$id" "$title" "$rectangle_agent_image"
+        fi
+        exec python3 -I "$assets/clone-tab.py" "$operation" "$id" "$title" ;;
     'startup-ports '*)
         fields=${requested#* }; id=${fields%% *}; ports=${fields#* }
         valid_token "$id" && [ "$fields" != "$id" ] || bad_resolution

@@ -301,6 +301,7 @@ enum Job {
     OpenPreview(u64),
     BuildAgent(Backend, String, String, Ports, Option<Snap>),
     CloneTab(Backend),
+    SavedName(SavedName),
     List(Backend),
     ParkedList(Backend),
     OpenSaved(Backend, saved::Entry, Option<Snap>, bool),
@@ -320,12 +321,46 @@ enum Dialog {
     AgentMemory(AgentMemoryDraft),
     Rename(u64, String),
     Clone(u64, String),
+    SavedName(SavedName),
     Close(u64, String),
     Forget(Backend, saved::Entry),
     StopParked(Backend, saved::Parked),
     StartupPage(Backend, saved::Entry, String, Option<String>),
     StartupPorts(Backend, saved::Entry, String, Option<String>),
     NewTab(NewTab),
+}
+
+struct SavedName {
+    backend: Backend,
+    entry: saved::Entry,
+    clone: bool,
+    name: String,
+    error: Option<String>,
+}
+
+impl SavedName {
+    fn new(backend: Backend, entry: &saved::Entry, clone: bool) -> Self {
+        let name = if clone {
+            String::new()
+        } else {
+            entry.title.clone()
+        };
+        Self {
+            backend,
+            entry: entry.clone(),
+            clone,
+            name,
+            error: None,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        if self.clone {
+            "Clone Tab"
+        } else {
+            "Rename Tab"
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2162,6 +2197,65 @@ impl Rectangle {
                 }
                 Ok(())
             }),
+            Job::SavedName(mut draft) => {
+                let result = result.and_then(|data| {
+                    let entries = match draft.backend {
+                        Backend::Primary => &mut self.entries,
+                        Backend::Secondary => &mut self.secondary_entries,
+                    };
+                    if draft.clone {
+                        let mut cloned = saved::parse(&data)?;
+                        let entry = cloned
+                            .pop()
+                            .filter(|entry| cloned.is_empty() && entry.id != draft.entry.id)
+                            .ok_or_else(|| {
+                                std::io::Error::other("The server did not return the cloned tab.")
+                            })?;
+                        entries.push(entry);
+                    } else {
+                        if data.trim() != "OK" {
+                            return Err(std::io::Error::other(
+                                "The server did not confirm the rename.",
+                            ));
+                        }
+                        let name = draft.name.trim();
+                        if let Some(entry) =
+                            entries.iter_mut().find(|entry| entry.id == draft.entry.id)
+                        {
+                            entry.title = name.into();
+                        }
+                        let owner = self
+                            .tabs
+                            .iter_mut()
+                            .find(|tab| {
+                                tab.backend == draft.backend
+                                    && tab.profile.as_deref() == Some(&draft.entry.id)
+                            })
+                            .map(|tab| {
+                                tab.title = name.into();
+                                tab.id
+                            });
+                        if let Some(owner) = owner {
+                            for tab in self
+                                .tabs
+                                .iter_mut()
+                                .filter(|tab| tab.agent_owner == Some(owner))
+                            {
+                                tab.agent_parent_title = Some(name.into());
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    draft.error = Some(error.to_string());
+                    if !self.quitting {
+                        self.dialog = Some(Dialog::SavedName(draft));
+                    }
+                    self.quitting = false;
+                }
+                Ok(())
+            }
             Job::OpenPreview(id) => result.and_then(|report| {
                 if !self.quitting
                     && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
@@ -3110,6 +3204,7 @@ impl Rectangle {
             Dialog::AgentMemory(_) => unreachable!(),
             Dialog::Rename(..) => "Rename tab",
             Dialog::Clone(..) => "Clone tab",
+            Dialog::SavedName(ref draft) => draft.label(),
             Dialog::Close(..) => "Close tab",
             Dialog::Forget(..) => "Delete saved session",
             Dialog::StopParked(..) => "Stop parked session",
@@ -3144,6 +3239,16 @@ impl Rectangle {
                         ui.label("Name the new tab");
                         ui.text_edit_singleline(name);
                         ui.label("The source pauses during copying. The clone is saved to Home and opens when ready.");
+                    }
+                    Dialog::SavedName(draft) => {
+                        ui.label(&draft.entry.title);
+                        let input = ui.text_edit_singleline(&mut draft.name);
+                        if input.changed() {
+                            draft.error = None;
+                        }
+                        if let Some(error) = &draft.error {
+                            ui.label(RichText::new(error).color(Color32::LIGHT_RED));
+                        }
                     }
                     Dialog::Forget(_, entry) => {
                         let data = if entry.agent_ports.is_some() { "Agent workspace" } else { "browser data" };
@@ -3237,7 +3342,8 @@ impl Rectangle {
                         choice = 4;
                     }
                 }
-                let waiting_for_preferences = self.preference_writes.pending() && matches!(dialog, Dialog::Close(..) | Dialog::Clone(..));
+                let waiting_for_preferences = self.preference_writes.pending() && (matches!(dialog, Dialog::Close(..) | Dialog::Clone(..))
+                        || matches!(&dialog, Dialog::SavedName(draft) if draft.clone));
                 if waiting_for_preferences {
                     ui.horizontal(|ui| { ui.spinner(); ui.label("Saving tab settings…"); });
                 }
@@ -3256,6 +3362,12 @@ impl Rectangle {
                                 choice = 1;
                             }
                         }
+                        Dialog::SavedName(draft) => {
+                            let enabled = saved::title(&draft.name).is_some() && self.job.is_none() && !waiting_for_preferences;
+                            if ui.add_enabled(enabled, egui::Button::new(draft.label())).clicked() {
+                                choice = 1;
+                            }
+                        }
                         Dialog::Clone(id, name) => {
                             let valid = saved::title(name).is_some_and(|name| {
                                 self.tabs.iter().any(|tab| tab.id == *id && tab.session.is_some())
@@ -3267,7 +3379,7 @@ impl Rectangle {
                         }
                         _ => {}
                     }
-                    if !matches!(dialog, Dialog::Rename(..) | Dialog::Clone(..)) && ui.add_enabled(!waiting_for_preferences, egui::Button::new("Delete")).clicked() {
+                    if !matches!(dialog, Dialog::Rename(..) | Dialog::Clone(..) | Dialog::SavedName(..)) && ui.add_enabled(!waiting_for_preferences, egui::Button::new("Delete")).clicked() {
                         choice = 2;
                     }
                     if ui.button("Cancel").clicked() {
@@ -3290,6 +3402,20 @@ impl Rectangle {
                         tab.agent_parent_title = Some(name.trim().into());
                     }
                 }
+            }
+            (1, Dialog::SavedName(draft)) => {
+                let operation = if draft.clone {
+                    "clone-saved"
+                } else {
+                    "rename-saved"
+                };
+                let command = format!(
+                    "{operation} {} {}",
+                    draft.entry.id,
+                    saved::encode(draft.name.trim())
+                );
+                let backend = draft.backend;
+                self.request(ctx, Job::SavedName(draft), backend, &command);
             }
             (1, Dialog::Clone(id, name)) => {
                 if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id)
@@ -4003,6 +4129,8 @@ impl Rectangle {
         }
         let progress = if matches!(&self.job, Some((Job::CloneTab(..), _))) {
             Some("Cloning tab… The source will resume when the copy is ready.")
+        } else if matches!(&self.job, Some((Job::SavedName(draft), _)) if draft.clone) {
+            Some("Cloning saved session…")
         } else if matches!(&self.job, Some((Job::PrepareAgentMedia(..), _))) {
             Some("Preparing shared folders… Large folders may take a while.")
         } else if self.job.is_some() && (self.home || block_input) {
@@ -4439,6 +4567,31 @@ impl Rectangle {
                                         |ui| {
                                             ui.set_width(ui.available_width());
                                             let row = Vec2::new(ui.available_width(), 26.0);
+                                            if !block_input && self.job.is_none() {
+                                                let rect = Rect::from_min_size(
+                                                    ui.next_widget_position(),
+                                                    row,
+                                                );
+                                                ui.interact(
+                                                    rect,
+                                                    ui.id().with("saved actions"),
+                                                    Sense::click(),
+                                                )
+                                                .context_menu(|ui| {
+                                                    for (label, clone) in
+                                                        [("Clone Tab", true), ("Rename Tab", false)]
+                                                    {
+                                                        if ui.button(label).clicked() {
+                                                            self.dialog = Some(Dialog::SavedName(
+                                                                SavedName::new(
+                                                                    backend, entry, clone,
+                                                                ),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                            }
                                             ui.allocate_ui_with_layout(
                                                 row,
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -4497,7 +4650,8 @@ impl Rectangle {
                                                                     RichText::new(&entry.title)
                                                                         .strong(),
                                                                 )
-                                                                .truncate(),
+                                                                .truncate()
+                                                                .selectable(false),
                                                             )
                                                             .on_hover_text(&entry.title);
                                                             if let Some(ports) = &entry.agent_ports
